@@ -1,0 +1,7 @@
+.venv/
+.env
+.env.local.idea
+*.pyc
+
+implementation_plans/
+walk_throughs/
