@@ -31,8 +31,9 @@ def _parse_database_url(url: str) -> dict:
         )
     query = parse_qs(parsed.query)
     options = {}
-    if "sslmode" in query:
-        options["sslmode"] = query["sslmode"][0]
+    for key in ("sslmode", "channel_binding"):
+        if key in query:
+            options[key] = query[key][0]
     db_config = {
         "ENGINE": "django.db.backends.postgresql",
         "NAME": unquote(parsed.path.lstrip("/")),
@@ -192,7 +193,7 @@ DISPATCH_JOB_REAPER_INTERVAL_SECONDS = float(
     os.getenv("DISPATCH_JOB_REAPER_INTERVAL_SECONDS", "15")
 )
 DISPATCH_WORKER_AUTOSTART = _env_bool("DISPATCH_WORKER_AUTOSTART", True)
-ASGI_SYNC_EXECUTOR_WORKERS = int(os.getenv("ASGI_SYNC_EXECUTOR_WORKERS", "20"))
+ASGI_SYNC_EXECUTOR_WORKERS = int(os.getenv("ASGI_SYNC_EXECUTOR_WORKERS", "4"))
 
 RIDER_HEARTBEAT_TTL_SECONDS = int(os.getenv("RIDER_HEARTBEAT_TTL_SECONDS", "60"))
 SSE_KEEPALIVE_SECONDS = float(os.getenv("SSE_KEEPALIVE_SECONDS", "15"))
