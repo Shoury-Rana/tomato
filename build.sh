@@ -7,6 +7,10 @@ if ! command -v uv >/dev/null 2>&1; then
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
+# Allow uv to download Python 3.15 if Render doesn't pre-install it
+export UV_PYTHON_DOWNLOADS=automatic
+uv python install 3.15
+
 uv sync --frozen
 
 # Use direct Neon URL for migrations when provided, otherwise DATABASE_URL
