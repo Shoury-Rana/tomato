@@ -58,7 +58,9 @@ class DispatchConcurrencyTests(TransactionTestCase):
         order = self._create_ready_order(cust, rest)
 
         riders = [
-            Rider.objects.create(user=_make_user(UserRole.RIDER), capacity=2)
+            Rider.objects.create(
+                user=_make_user(UserRole.RIDER), capacity=2, reserved_orders_count=1
+            )
             for _ in range(5)
         ]
         offers = [
@@ -100,7 +102,9 @@ class DispatchConcurrencyTests(TransactionTestCase):
         rest = Restaurant.objects.create(
             owner=_make_user(UserRole.RESTAURANT), name="Cap Rest", lat=12.97, lng=77.59
         )
-        rider = Rider.objects.create(user=_make_user(UserRole.RIDER), capacity=2)
+        rider = Rider.objects.create(
+            user=_make_user(UserRole.RIDER), capacity=2, reserved_orders_count=0
+        )
 
         orders = [self._create_ready_order(cust, rest) for _ in range(6)]
         offers = [

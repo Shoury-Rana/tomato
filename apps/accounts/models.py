@@ -71,6 +71,7 @@ class Rider(models.Model):
     )
     capacity = models.PositiveIntegerField(default=2)
     active_orders_count = models.PositiveIntegerField(default=0)
+    reserved_orders_count = models.PositiveIntegerField(default=0)
     last_lat = models.FloatField(null=True, blank=True)
     last_lng = models.FloatField(null=True, blank=True)
     last_seen_at = models.DateTimeField(null=True, blank=True)
@@ -88,10 +89,23 @@ class Rider(models.Model):
                 name="rider_active_orders_gte_0",
             ),
             CheckConstraint(
+                condition=Q(reserved_orders_count__gte=0),
+                name="rider_reserved_orders_gte_0",
+            ),
+            CheckConstraint(
                 condition=Q(active_orders_count__lte=F("capacity")),
                 name="rider_active_orders_lte_capacity",
+            ),
+            CheckConstraint(
+                condition=Q(
+                    active_orders_count__lte=F("capacity") - F("reserved_orders_count")
+                ),
+                name="rider_active_plus_reserved_lte_capacity",
             ),
         ]
 
     def __str__(self) -> str:
-        return f"Rider {self.id} ({self.active_orders_count}/{self.capacity})"
+        return (
+            f"Rider {self.id} "
+            f"(active={self.active_orders_count}, reserved={self.reserved_orders_count}/{self.capacity})"
+        )

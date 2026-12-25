@@ -59,6 +59,9 @@ ALLOWED_HOSTS = [
     for h in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1,testserver").split(",")
     if h.strip()
 ]
+_render_hostname = os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip()
+if _render_hostname and _render_hostname not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(_render_hostname)
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -184,7 +187,12 @@ DISPATCH_RADIUS_STEPS_KM = [
 DISPATCH_OFFER_TTL_SECONDS = int(os.getenv("DISPATCH_OFFER_TTL_SECONDS", "30"))
 DISPATCH_RETRY_BACKOFF_SECONDS = int(os.getenv("DISPATCH_RETRY_BACKOFF_SECONDS", "5"))
 DISPATCH_POLL_INTERVAL_SECONDS = float(os.getenv("DISPATCH_POLL_INTERVAL_SECONDS", "0.5"))
+DISPATCH_JOB_LEASE_SECONDS = int(os.getenv("DISPATCH_JOB_LEASE_SECONDS", "60"))
+DISPATCH_JOB_REAPER_INTERVAL_SECONDS = float(
+    os.getenv("DISPATCH_JOB_REAPER_INTERVAL_SECONDS", "15")
+)
 DISPATCH_WORKER_AUTOSTART = _env_bool("DISPATCH_WORKER_AUTOSTART", True)
+ASGI_SYNC_EXECUTOR_WORKERS = int(os.getenv("ASGI_SYNC_EXECUTOR_WORKERS", "20"))
 
 RIDER_HEARTBEAT_TTL_SECONDS = int(os.getenv("RIDER_HEARTBEAT_TTL_SECONDS", "60"))
 SSE_KEEPALIVE_SECONDS = float(os.getenv("SSE_KEEPALIVE_SECONDS", "15"))

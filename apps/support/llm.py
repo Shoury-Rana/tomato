@@ -92,12 +92,13 @@ def answer_support_question(order: Order, question: str) -> dict:
 
     try:
         with httpx.Client(timeout=float(settings.LLM_TIMEOUT_SECONDS)) as client:
-            for _ in range(3):
+            for turn in range(3):
                 body = {
                     "model": settings.LLM_MODEL,
                     "messages": messages,
                     "tools": TOOL_DEFINITIONS,
-                    "tool_choice": "auto",
+                    # Force at least one real tool call on the first turn
+                    "tool_choice": "required" if turn == 0 else "auto",
                     "temperature": 0.0,
                 }
                 resp = client.post(settings.LLM_BASE_URL, headers=headers, json=body)
@@ -108,13 +109,8 @@ def answer_support_question(order: Order, question: str) -> dict:
 
                 if not requested_tools:
                     final_text = (choice.get("content") or "").strip()
-                    if not final_text:
+                    if not final_text or not tool_audit:
                         break
-                    # Ensure we always return tool-grounded metadata
-                    if not tool_audit:
-                        tool_audit.append(
-                            {"tool": "get_order_status", "result": status_data}
-                        )
                     return {
                         "order_id": str(order.id),
                         "status": status_data["status"],

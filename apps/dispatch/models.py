@@ -92,6 +92,8 @@ class DispatchJob(models.Model):
     attempts = models.PositiveIntegerField(default=0)
     max_attempts = models.PositiveIntegerField(default=20)
     run_at = models.DateTimeField(db_index=True)
+    locked_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    locked_by = models.CharField(max_length=128, blank=True, default="")
     last_error = models.TextField(blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -100,6 +102,7 @@ class DispatchJob(models.Model):
         db_table = "dispatch_jobs"
         indexes = [
             models.Index(fields=["status", "run_at"]),
+            models.Index(fields=["status", "locked_at"]),
         ]
 
     def __str__(self) -> str:

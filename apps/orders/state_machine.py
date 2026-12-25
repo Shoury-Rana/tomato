@@ -216,11 +216,13 @@ def transition_order_status(
             )
             should_notify_worker = True
 
-        # Free rider capacity and cancel pending offers when terminal
+        # Free rider capacity and cancel pending offers (releasing reservations) when terminal
         if new_status in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}:
-            DispatchOffer.objects.filter(
-                order=order, status=OfferStatus.PENDING
-            ).update(status=OfferStatus.CANCELLED, responded_at=now)
+            from apps.dispatch.services import release_pending_offers_for_order
+
+            release_pending_offers_for_order(
+                order, new_status=OfferStatus.CANCELLED, now=now
+            )
             DispatchJob.objects.filter(order=order, status="PENDING").update(
                 status="DONE"
             )

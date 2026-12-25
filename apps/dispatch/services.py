@@ -1,4 +1,4 @@
-"""Concurrency-safe dispatch, offer expiration, and acceptance services."""
+"""Concurrency-safe dispatch, capacity reservations, offer expiration, and acceptance."""
 
 import logging
 from datetime import timedelta
@@ -48,10 +48,69 @@ def _publish_assignment_event(order_id: str, rider_id: str) -> None:
         logger.exception("Failed to publish assignment event for order %s", order_id)
 
 
-def create_next_offer_for_order(order_id) -> DispatchOffer | None:
-    """Find nearest online rider with spare capacity and issue a 30s DispatchOffer.
+def _decrement_reservation(rider: Rider) -> None:
+    if rider.reserved_orders_count > 0:
+        rider.reserved_orders_count -= 1
+        rider.save(update_fields=["reserved_orders_count"])
 
-    Re-schedules a DISPATCH_ORDER job with backoff if no rider is available yet.
+
+def release_pending_offers_for_order(
+    order: Order,
+    *,
+    new_status: str = OfferStatus.CANCELLED,
+    exclude_offer_id=None,
+    only_expired: bool = False,
+    now=None,
+) -> int:
+    """Release pending offers for an already-locked order and decrement rider reservations.
+
+    Caller MUST hold the `Order` row lock (`select_for_update()`).
+    Riders are locked in deterministic ascending UUID order to avoid deadlocks.
+    """
+    current_time = now or timezone.now()
+    qs = DispatchOffer.objects.filter(order=order, status=OfferStatus.PENDING)
+    if exclude_offer_id is not None:
+        qs = qs.exclude(id=exclude_offer_id)
+    if only_expired:
+        qs = qs.filter(expires_at__lte=current_time)
+
+    pending_refs = list(qs.values("id", "rider_id"))
+    if not pending_refs:
+        return 0
+
+    offer_ids = [ref["id"] for ref in pending_refs]
+    rider_ids = sorted({ref["rider_id"] for ref in pending_refs}, key=str)
+
+    # Lock riders in canonical ID order, then offers
+    locked_riders = {
+        r.id: r
+        for r in Rider.objects.select_for_update().filter(id__in=rider_ids).order_by("id")
+    }
+    locked_offers = list(
+        DispatchOffer.objects.select_for_update().filter(
+            id__in=offer_ids, status=OfferStatus.PENDING
+        )
+    )
+    released_count = 0
+    for off in locked_offers:
+        off.status = new_status
+        off.responded_at = current_time
+        off.save(update_fields=["status", "responded_at"])
+        rider = locked_riders.get(off.rider_id)
+        if rider is not None and rider.reserved_orders_count > 0:
+            rider.reserved_orders_count -= 1
+            rider.save(update_fields=["reserved_orders_count"])
+        released_count += 1
+    return released_count
+
+
+def create_next_offer_for_order(order_id) -> DispatchOffer | None:
+    """Find nearest online rider with unreserved spare capacity and issue a 30s offer.
+
+    Atomically reserves 1 slot in `rider.reserved_orders_count` inside the same
+    DB transaction as `DispatchOffer(status=PENDING)`. DB CHECK constraint
+    `active_orders_count + reserved_orders_count <= capacity` guarantees no
+    concurrent dispatch workers can over-reserve a rider.
     """
     now = timezone.now()
     offer_ttl = timedelta(seconds=int(settings.DISPATCH_OFFER_TTL_SECONDS))
@@ -59,7 +118,7 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
 
     with transaction.atomic():
         order = (
-            Order.objects.select_for_update()
+            Order.objects.select_for_update(of=("self",))
             .select_related("restaurant")
             .filter(id=order_id)
             .first()
@@ -69,12 +128,10 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
         if order.status != OrderStatus.READY or order.assigned_rider_id is not None:
             return None
 
-        # Lazily expire any stale PENDING offer for this order
-        expired_qs = DispatchOffer.objects.filter(
-            order=order, status=OfferStatus.PENDING, expires_at__lte=now
+        # Lazily expire any stale PENDING offers for this order and release reservations
+        release_pending_offers_for_order(
+            order, new_status=OfferStatus.EXPIRED, only_expired=True, now=now
         )
-        if expired_qs.exists():
-            expired_qs.update(status=OfferStatus.EXPIRED, responded_at=now)
 
         # If there is already a live PENDING offer, do not double-offer
         if DispatchOffer.objects.filter(
@@ -89,8 +146,6 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
             )
         )
 
-        # Query Redis GEO across expanding radius steps (outside heavy locks where possible;
-        # Redis GEO read is sub-millisecond).
         chosen_rider = None
         chosen_distance = 0.0
         for radius_km in settings.DISPATCH_RADIUS_STEPS_KM:
@@ -98,7 +153,7 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
                 lat=order.restaurant.lat,
                 lng=order.restaurant.lng,
                 radius_km=radius_km,
-                limit=25,
+                limit=50,
                 exclude_ids=already_offered_ids,
             )
             if not candidates:
@@ -111,7 +166,7 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
                 str(r.id): r
                 for r in Rider.objects.select_for_update(skip_locked=True).filter(
                     id__in=candidate_ids,
-                    active_orders_count__lt=F("capacity"),
+                    active_orders_count__lt=F("capacity") - F("reserved_orders_count"),
                 )
             }
             for rid in candidate_ids:
@@ -123,7 +178,6 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
                 break
 
         if chosen_rider is None:
-            # Schedule a retry so the order is picked up as soon as a rider is free
             DispatchJob.objects.create(
                 order=order,
                 job_type=JobType.DISPATCH_ORDER,
@@ -133,6 +187,10 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
 
         expires_at = now + offer_ttl
         try:
+            # Reserve capacity atomically alongside creating the PENDING offer
+            chosen_rider.reserved_orders_count += 1
+            chosen_rider.save(update_fields=["reserved_orders_count"])
+
             offer = DispatchOffer.objects.create(
                 order=order,
                 rider=chosen_rider,
@@ -141,7 +199,6 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
                 expires_at=expires_at,
             )
         except IntegrityError:
-            # Another concurrent worker already offered this rider; retry immediately
             DispatchJob.objects.create(
                 order=order,
                 job_type=JobType.DISPATCH_ORDER,
@@ -159,21 +216,31 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
 
 
 def expire_offer(offer_id) -> bool:
-    """Expire a PENDING offer if past expires_at and trigger reassignment."""
+    """Expire a PENDING offer if past expires_at, release reservation, and reassign.
+
+    Follows strict global lock order: Order -> Rider -> DispatchOffer.
+    """
     now = timezone.now()
+    offer_ref = (
+        DispatchOffer.objects.filter(id=offer_id)
+        .values("id", "order_id", "rider_id")
+        .first()
+    )
+    if not offer_ref:
+        return False
+
     with transaction.atomic():
-        offer = (
-            DispatchOffer.objects.select_for_update()
-            .select_related("order")
-            .filter(id=offer_id)
-            .first()
-        )
+        order = Order.objects.select_for_update().filter(id=offer_ref["order_id"]).first()
+        if not order:
+            return False
+        rider = Rider.objects.select_for_update().filter(id=offer_ref["rider_id"]).first()
+        offer = DispatchOffer.objects.select_for_update().filter(id=offer_id).first()
+
         if not offer or offer.status != OfferStatus.PENDING:
             return False
         if offer.expires_at > now:
-            # Too early; reschedule
             DispatchJob.objects.create(
-                order=offer.order,
+                order=order,
                 offer=offer,
                 job_type=JobType.EXPIRE_OFFER,
                 run_at=offer.expires_at,
@@ -183,8 +250,9 @@ def expire_offer(offer_id) -> bool:
         offer.status = OfferStatus.EXPIRED
         offer.responded_at = now
         offer.save(update_fields=["status", "responded_at"])
+        if rider is not None:
+            _decrement_reservation(rider)
 
-        order = Order.objects.select_for_update().get(id=offer.order_id)
         if order.status == OrderStatus.READY and order.assigned_rider_id is None:
             DispatchJob.objects.create(
                 order=order,
@@ -194,17 +262,12 @@ def expire_offer(offer_id) -> bool:
         return True
 
 
-def accept_offer(rider_id, offer_id, actor_user=None) -> tuple[DispatchOffer, Order]:
-    """Concurrency-safe offer acceptance.
+def reject_offer(rider_id, offer_id) -> DispatchOffer:
+    """Reject a PENDING offer, release reservation, and trigger reassignment.
 
-    Strict global lock order to prevent deadlocks:
-        1. Order (select_for_update)
-        2. Rider (select_for_update)
-        3. DispatchOffer (select_for_update)
+    Follows strict global lock order: Order -> Rider -> DispatchOffer.
     """
     now = timezone.now()
-
-    # Read offer's order_id unlocked first so we can acquire locks in canonical order
     offer_ref = (
         DispatchOffer.objects.filter(id=offer_id)
         .values("id", "order_id", "rider_id")
@@ -222,6 +285,68 @@ def accept_offer(rider_id, offer_id, actor_user=None) -> tuple[DispatchOffer, Or
             code="FORBIDDEN",
             http_status=http_status.HTTP_403_FORBIDDEN,
         )
+
+    with transaction.atomic():
+        order = Order.objects.select_for_update().filter(id=offer_ref["order_id"]).first()
+        rider = Rider.objects.select_for_update().filter(id=rider_id).first()
+        offer = DispatchOffer.objects.select_for_update().filter(id=offer_id).first()
+
+        if not order or not rider or not offer:
+            raise AppAPIError(
+                "Offer not found.",
+                code="OFFER_NOT_FOUND",
+                http_status=http_status.HTTP_404_NOT_FOUND,
+            )
+        if offer.status != OfferStatus.PENDING:
+            raise AppAPIError(
+                f"Offer is no longer pending (status={offer.status}).",
+                code="OFFER_NOT_PENDING",
+                http_status=http_status.HTTP_409_CONFLICT,
+            )
+
+        offer.status = OfferStatus.REJECTED
+        offer.responded_at = now
+        offer.save(update_fields=["status", "responded_at"])
+        _decrement_reservation(rider)
+
+        if order.status == OrderStatus.READY and order.assigned_rider_id is None:
+            DispatchJob.objects.create(
+                order=order,
+                job_type=JobType.DISPATCH_ORDER,
+                run_at=now,
+            )
+        return offer
+
+
+def accept_offer(rider_id, offer_id, actor_user=None) -> tuple[DispatchOffer, Order]:
+    """Concurrency-safe offer acceptance converting reservation -> active order.
+
+    Strict global lock order to prevent deadlocks:
+        1. Order (select_for_update)
+        2. Rider (select_for_update)
+        3. DispatchOffer (select_for_update)
+    """
+    now = timezone.now()
+
+    offer_ref = (
+        DispatchOffer.objects.filter(id=offer_id)
+        .values("id", "order_id", "rider_id")
+        .first()
+    )
+    if not offer_ref:
+        raise AppAPIError(
+            "Offer not found.",
+            code="OFFER_NOT_FOUND",
+            http_status=http_status.HTTP_404_NOT_FOUND,
+        )
+    if str(offer_ref["rider_id"]) != str(rider_id):
+        raise AppAPIError(
+            "Offer does not belong to this rider.",
+            code="FORBIDDEN",
+            http_status=http_status.HTTP_403_FORBIDDEN,
+        )
+
+    deferred_error: AppAPIError | None = None
 
     try:
         with transaction.atomic():
@@ -268,6 +393,7 @@ def accept_offer(rider_id, offer_id, actor_user=None) -> tuple[DispatchOffer, Or
                 offer.status = OfferStatus.EXPIRED
                 offer.responded_at = now
                 offer.save(update_fields=["status", "responded_at"])
+                _decrement_reservation(rider)
                 if (
                     order.status == OrderStatus.READY
                     and order.assigned_rider_id is None
@@ -277,69 +403,74 @@ def accept_offer(rider_id, offer_id, actor_user=None) -> tuple[DispatchOffer, Or
                         job_type=JobType.DISPATCH_ORDER,
                         run_at=now,
                     )
-                raise AppAPIError(
+                deferred_error = AppAPIError(
                     "Offer has expired.",
                     code="OFFER_EXPIRED",
                     http_status=http_status.HTTP_409_CONFLICT,
                 )
-
-            if order.status != OrderStatus.READY:
-                raise AppAPIError(
+            elif order.status != OrderStatus.READY:
+                offer.status = OfferStatus.CANCELLED
+                offer.responded_at = now
+                offer.save(update_fields=["status", "responded_at"])
+                _decrement_reservation(rider)
+                deferred_error = AppAPIError(
                     f"Order is not ready for assignment (status={order.status}).",
                     code="ORDER_NOT_READY",
                     http_status=http_status.HTTP_409_CONFLICT,
                 )
-
-            if order.assigned_rider_id is not None:
+            elif order.assigned_rider_id is not None:
                 offer.status = OfferStatus.CANCELLED
                 offer.responded_at = now
                 offer.save(update_fields=["status", "responded_at"])
-                raise AppAPIError(
+                _decrement_reservation(rider)
+                deferred_error = AppAPIError(
                     "Order has already been assigned to another rider.",
                     code="ORDER_ALREADY_ASSIGNED",
                     http_status=http_status.HTTP_409_CONFLICT,
                 )
-
-            if rider.active_orders_count >= rider.capacity:
+            elif rider.active_orders_count >= rider.capacity:
                 raise AppAPIError(
                     "Rider is already at full capacity.",
                     code="RIDER_AT_CAPACITY",
                     http_status=http_status.HTTP_409_CONFLICT,
                 )
+            else:
+                # Atomically convert reservation into an active order
+                offer.status = OfferStatus.ACCEPTED
+                offer.responded_at = now
+                offer.save(update_fields=["status", "responded_at"])
 
-            # Commit assignment atomically
-            offer.status = OfferStatus.ACCEPTED
-            offer.responded_at = now
-            offer.save(update_fields=["status", "responded_at"])
+                order.assigned_rider = rider
+                order.save(update_fields=["assigned_rider", "updated_at"])
 
-            order.assigned_rider = rider
-            order.save(update_fields=["assigned_rider", "updated_at"])
+                if rider.reserved_orders_count > 0:
+                    rider.reserved_orders_count -= 1
+                rider.active_orders_count += 1
+                rider.save(update_fields=["reserved_orders_count", "active_orders_count"])
 
-            rider.active_orders_count += 1
-            rider.save(update_fields=["active_orders_count"])
+                # Cancel any other open offers (releasing their riders' reservations)
+                release_pending_offers_for_order(
+                    order,
+                    new_status=OfferStatus.CANCELLED,
+                    exclude_offer_id=offer.id,
+                    now=now,
+                )
+                DispatchJob.objects.filter(
+                    order=order, status=JobStatus.PENDING
+                ).update(status=JobStatus.DONE)
 
-            # Cancel any other open offers & jobs for this order
-            DispatchOffer.objects.filter(
-                order=order, status=OfferStatus.PENDING
-            ).exclude(id=offer.id).update(
-                status=OfferStatus.CANCELLED, responded_at=now
-            )
-            DispatchJob.objects.filter(
-                order=order, status=JobStatus.PENDING
-            ).update(status=JobStatus.DONE)
+                OrderEvent.objects.create(
+                    order=order,
+                    from_status=order.status,
+                    to_status=order.status,
+                    actor_id=str(actor_user.id) if actor_user else str(rider.user_id),
+                    actor_role=actor_user.role if actor_user else "RIDER",
+                    metadata={"event": "rider_assigned", "rider_id": str(rider.id)},
+                )
 
-            OrderEvent.objects.create(
-                order=order,
-                from_status=order.status,
-                to_status=order.status,
-                actor_id=str(actor_user.id) if actor_user else str(rider.user_id),
-                actor_role=actor_user.role if actor_user else "RIDER",
-                metadata={"event": "rider_assigned", "rider_id": str(rider.id)},
-            )
-
-            oid = str(order.id)
-            rid = str(rider.id)
-            transaction.on_commit(lambda: _publish_assignment_event(oid, rid))
+                oid = str(order.id)
+                rid = str(rider.id)
+                transaction.on_commit(lambda: _publish_assignment_event(oid, rid))
 
     except IntegrityError as exc:
         raise AppAPIError(
@@ -347,5 +478,8 @@ def accept_offer(rider_id, offer_id, actor_user=None) -> tuple[DispatchOffer, Or
             code="ASSIGNMENT_CONFLICT",
             http_status=http_status.HTTP_409_CONFLICT,
         ) from exc
+
+    if deferred_error is not None:
+        raise deferred_error
 
     return offer, order

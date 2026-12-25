@@ -30,11 +30,21 @@ class CreateOrderSerializer(serializers.Serializer):
     def validate(self, attrs):
         computed_total = sum(
             item["price"] * item["qty"] for item in attrs["items"]
-        )
+        ).quantize(Decimal("0.01"))
         if "total" in attrs and attrs["total"] is not None:
-            attrs["total"] = Decimal(attrs["total"]).quantize(Decimal("0.01"))
+            provided_total = Decimal(attrs["total"]).quantize(Decimal("0.01"))
+            if provided_total != computed_total:
+                raise serializers.ValidationError(
+                    {
+                        "total": (
+                            f"Order total ({provided_total}) does not match "
+                            f"sum of item prices ({computed_total})."
+                        )
+                    }
+                )
+            attrs["total"] = provided_total
         else:
-            attrs["total"] = Decimal(computed_total).quantize(Decimal("0.01"))
+            attrs["total"] = computed_total
         if attrs["total"] <= Decimal("0.00"):
             raise serializers.ValidationError({"total": "Order total must be > 0."})
         return attrs

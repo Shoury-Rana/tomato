@@ -61,7 +61,11 @@ class OrderEventHub:
             targets = list(self._subscribers.get(str(order_id), ()))
         for loop, queue in targets:
             if not loop.is_closed():
-                loop.call_soon_threadsafe(self._enqueue, queue, message)
+                try:
+                    loop.call_soon_threadsafe(self._enqueue, queue, message)
+                except RuntimeError:
+                    # Event loop closed between is_closed() check and enqueue
+                    pass
 
 
 def format_sse(event_type: str, data: dict[str, Any]) -> str:

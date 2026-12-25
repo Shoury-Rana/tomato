@@ -1,10 +1,15 @@
-"""PostgreSQL SKIP LOCKED async dispatch worker."""
+"""PostgreSQL SKIP LOCKED async dispatch worker with lease-based crash recovery."""
 
 import logging
+import os
 import threading
+import time
+import uuid
+from datetime import timedelta
 
 from django.conf import settings
 from django.db import close_old_connections, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.dispatch.models import DispatchJob, JobStatus, JobType
@@ -18,21 +23,91 @@ _worker_lock = threading.Lock()
 _worker_thread: threading.Thread | None = None
 
 
+def _make_worker_id() -> str:
+    return f"worker-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+
+
 def notify_worker() -> None:
     """Wake the in-process dispatch worker immediately after commit."""
     _wake_event.set()
 
 
-def process_one_job() -> bool:
+def recover_stale_jobs(lease_seconds: int | None = None) -> int:
+    """Reset RUNNING jobs whose lease has expired back to PENDING (or FAILED).
+
+    Jobs actively held by a healthy worker within `lease_seconds` are untouched.
+    """
+    lease = (
+        int(settings.DISPATCH_JOB_LEASE_SECONDS)
+        if lease_seconds is None
+        else int(lease_seconds)
+    )
+    now = timezone.now()
+    cutoff = now - timedelta(seconds=lease)
+    recovered = 0
+
+    with transaction.atomic():
+        stale_jobs = list(
+            DispatchJob.objects.select_for_update(skip_locked=True).filter(
+                status=JobStatus.RUNNING,
+                locked_at__lte=cutoff,
+            )
+        )
+        # Also recover legacy RUNNING rows that have locked_at=None
+        null_locked = list(
+            DispatchJob.objects.select_for_update(skip_locked=True).filter(
+                status=JobStatus.RUNNING,
+                locked_at__isnull=True,
+                updated_at__lte=cutoff,
+            )
+        )
+        for job in stale_jobs + null_locked:
+            job.status = (
+                JobStatus.FAILED
+                if job.attempts >= job.max_attempts
+                else JobStatus.PENDING
+            )
+            job.locked_at = None
+            job.locked_by = ""
+            job.run_at = now
+            job.last_error = "Recovered after worker lease expiration."
+            job.save(
+                update_fields=[
+                    "status",
+                    "locked_at",
+                    "locked_by",
+                    "run_at",
+                    "last_error",
+                    "updated_at",
+                ]
+            )
+            recovered += 1
+
+    if recovered:
+        logger.warning("Recovered %d stale RUNNING dispatch job(s)", recovered)
+    return recovered
+
+
+def process_one_job(worker_id: str | None = None) -> bool:
     """Claim and process a single due DispatchJob using FOR UPDATE SKIP LOCKED.
 
-    Returns True if a job was claimed and processed, False if queue was empty.
+    Lease-based claiming prevents reclaiming jobs actively processed by a healthy
+    worker, while automatically reclaiming jobs whose lease expired after a crash.
+    Fencing via `locked_by=worker_id` ensures a zombie worker cannot overwrite
+    state after losing its lease.
     """
+    wid = worker_id or _make_worker_id()
     now = timezone.now()
+    lease_seconds = int(settings.DISPATCH_JOB_LEASE_SECONDS)
+    lease_cutoff = now - timedelta(seconds=lease_seconds)
+
     with transaction.atomic():
         job = (
             DispatchJob.objects.select_for_update(skip_locked=True)
-            .filter(status=JobStatus.PENDING, run_at__lte=now)
+            .filter(
+                Q(status=JobStatus.PENDING, run_at__lte=now)
+                | Q(status=JobStatus.RUNNING, locked_at__lte=lease_cutoff)
+            )
             .order_by("run_at", "created_at")
             .first()
         )
@@ -40,7 +115,11 @@ def process_one_job() -> bool:
             return False
         job.status = JobStatus.RUNNING
         job.attempts += 1
-        job.save(update_fields=["status", "attempts", "updated_at"])
+        job.locked_at = now
+        job.locked_by = wid
+        job.save(
+            update_fields=["status", "attempts", "locked_at", "locked_by", "updated_at"]
+        )
 
     try:
         if job.job_type == JobType.DISPATCH_ORDER:
@@ -49,16 +128,21 @@ def process_one_job() -> bool:
             expire_offer(job.offer_id)
         else:
             logger.warning("Ignoring unknown job %s (%s)", job.id, job.job_type)
-        DispatchJob.objects.filter(id=job.id).update(
-            status=JobStatus.DONE, updated_at=timezone.now()
+        DispatchJob.objects.filter(id=job.id, locked_by=wid).update(
+            status=JobStatus.DONE,
+            locked_at=None,
+            locked_by="",
+            updated_at=timezone.now(),
         )
     except Exception as exc:
         logger.exception("DispatchJob %s failed: %s", job.id, exc)
         next_status = (
             JobStatus.FAILED if job.attempts >= job.max_attempts else JobStatus.PENDING
         )
-        DispatchJob.objects.filter(id=job.id).update(
+        DispatchJob.objects.filter(id=job.id, locked_by=wid).update(
             status=next_status,
+            locked_at=None,
+            locked_by="",
             last_error=str(exc),
             run_at=timezone.now() + timezone.timedelta(seconds=2),
             updated_at=timezone.now(),
@@ -69,12 +153,34 @@ def process_one_job() -> bool:
 def run_worker_loop(stop_event: threading.Event | None = None) -> None:
     """Run the continuous worker loop until stop_event is set."""
     stop = stop_event or _stop_event
+    worker_id = _make_worker_id()
     poll_interval = float(settings.DISPATCH_POLL_INTERVAL_SECONDS)
-    logger.info("Dispatch worker started (poll_interval=%.2fs)", poll_interval)
+    reaper_interval = float(settings.DISPATCH_JOB_REAPER_INTERVAL_SECONDS)
+    last_reap = 0.0
+
+    logger.info(
+        "Dispatch worker %s started (poll=%.2fs, lease=%ds)",
+        worker_id,
+        poll_interval,
+        int(settings.DISPATCH_JOB_LEASE_SECONDS),
+    )
+
+    try:
+        close_old_connections()
+        recover_stale_jobs()
+        last_reap = time.monotonic()
+    except Exception:
+        logger.exception("Initial stale job recovery failed")
+
     while not stop.is_set():
         try:
             close_old_connections()
-            did_work = process_one_job()
+            now_mono = time.monotonic()
+            if now_mono - last_reap >= reaper_interval:
+                recover_stale_jobs()
+                last_reap = now_mono
+
+            did_work = process_one_job(worker_id=worker_id)
             if not did_work:
                 _wake_event.wait(timeout=poll_interval)
                 _wake_event.clear()
@@ -84,7 +190,7 @@ def run_worker_loop(stop_event: threading.Event | None = None) -> None:
             _wake_event.clear()
         finally:
             close_old_connections()
-    logger.info("Dispatch worker stopped")
+    logger.info("Dispatch worker %s stopped", worker_id)
 
 
 def start_worker_thread() -> None:
