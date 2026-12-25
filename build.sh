@@ -7,8 +7,10 @@ if ! command -v uv >/dev/null 2>&1; then
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
-# Allow uv to download Python 3.15 if Render doesn't pre-install it
+# Allow uv to download and use managed Python 3.15 on Render
+export PATH="$HOME/.local/bin:$PATH"
 export UV_PYTHON_DOWNLOADS=automatic
+export UV_PYTHON_PREFERENCE=managed
 uv python install 3.15
 
 uv sync --frozen
