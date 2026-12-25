@@ -9,6 +9,7 @@ fi
 
 # Allow uv to download and use managed Python 3.15 on Render
 export PATH="$HOME/.local/bin:$PATH"
+unset UV_NO_MANAGED_PYTHON
 export UV_PYTHON_DOWNLOADS=automatic
 export UV_PYTHON_PREFERENCE=managed
 uv python install 3.15
