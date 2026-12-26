@@ -25,6 +25,17 @@ from apps.tracking.hub import event_hub
 
 logger = logging.getLogger(__name__)
 
+MAX_DISPATCH_ATTEMPTS = 15
+MAX_DISPATCH_AGE_SECONDS = 600  # 10 minutes after READY
+_RETRY_BACKOFF_MULTIPLIERS = (1, 1, 2, 2, 4, 6, 12)
+
+
+def _compute_retry_delay_seconds(attempt: int, base_seconds: int) -> int:
+    base = max(1, int(base_seconds))
+    idx = min(max(0, attempt - 1), len(_RETRY_BACKOFF_MULTIPLIERS) - 1)
+    cap = max(60, base)
+    return min(cap, base * _RETRY_BACKOFF_MULTIPLIERS[idx])
+
 
 def _publish_assignment_event(order_id: str, rider_id: str) -> None:
     try:
@@ -114,7 +125,6 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
     """
     now = timezone.now()
     offer_ttl = timedelta(seconds=int(settings.DISPATCH_OFFER_TTL_SECONDS))
-    backoff = timedelta(seconds=int(settings.DISPATCH_RETRY_BACKOFF_SECONDS))
 
     with transaction.atomic():
         order = (
@@ -180,10 +190,30 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
             excluded_ids.update(candidate_ids)
 
         if chosen_rider is None:
+            ready_anchor = order.ready_at or order.created_at
+            order_age_seconds = (now - ready_anchor).total_seconds()
+            attempt_count = DispatchJob.objects.filter(
+                order=order, job_type=JobType.DISPATCH_ORDER
+            ).count()
+            if (
+                attempt_count >= MAX_DISPATCH_ATTEMPTS
+                or order_age_seconds >= MAX_DISPATCH_AGE_SECONDS
+            ):
+                logger.warning(
+                    "Stopping dispatch retries for order %s (attempts=%d, age=%.1fs): no available rider.",
+                    order.id,
+                    attempt_count,
+                    order_age_seconds,
+                )
+                return None
+
+            delay_seconds = _compute_retry_delay_seconds(
+                attempt_count, int(settings.DISPATCH_RETRY_BACKOFF_SECONDS)
+            )
             DispatchJob.objects.create(
                 order=order,
                 job_type=JobType.DISPATCH_ORDER,
-                run_at=now + backoff,
+                run_at=now + timedelta(seconds=delay_seconds),
             )
             return None
 

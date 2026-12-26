@@ -73,6 +73,12 @@ class OrderListCreateView(APIView):
                 message="Idempotency-Key header is required.",
                 http_status=status.HTTP_400_BAD_REQUEST,
             )
+        if len(idempotency_key) > 255:
+            return error_response(
+                code="VALIDATION_ERROR",
+                message="Idempotency-Key header must be at most 255 characters.",
+                http_status=status.HTTP_400_BAD_REQUEST,
+            )
 
         serializer = CreateOrderSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -148,9 +154,11 @@ class OrderListCreateView(APIView):
                     metadata={"total": str(order.total)},
                 )
         except IntegrityError:
-            existing = Order.objects.get(
+            existing = Order.objects.filter(
                 customer=customer, idempotency_key=idempotency_key
-            )
+            ).first()
+            if existing is None:
+                raise
             if existing.request_hash != request_hash:
                 return error_response(
                     code="IDEMPOTENCY_KEY_REUSED",

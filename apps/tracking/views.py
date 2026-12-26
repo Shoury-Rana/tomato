@@ -4,7 +4,7 @@ import asyncio
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
-from django.db import close_old_connections
+from django.db import connections
 from django.http import JsonResponse, StreamingHttpResponse
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
@@ -27,6 +27,13 @@ ACTIVE_TRACKED_STATUSES = [
     OrderStatus.READY,
     OrderStatus.PICKED_UP,
 ]
+
+
+def _cleanup_db_connections() -> None:
+    """Close stale/unusable connections without breaking atomic TestCase transactions."""
+    for conn in connections.all(initialized_only=True):
+        if not conn.in_atomic_block:
+            conn.close_if_unusable_or_obsolete()
 
 
 class RiderLocationView(APIView):
@@ -124,14 +131,14 @@ def _authenticate_bearer_sync(auth_header: str):
     except (InvalidToken, TokenError) as exc:
         return None, ("UNAUTHORIZED", f"Invalid or expired token: {exc}", 401)
     finally:
-        close_old_connections()
+        _cleanup_db_connections()
 
 
 def _load_order_and_snapshot_sync(order_id, user):
     try:
         return _load_order_and_snapshot_inner(order_id, user)
     finally:
-        close_old_connections()
+        _cleanup_db_connections()
 
 
 def _load_order_and_snapshot_inner(order_id, user):

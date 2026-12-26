@@ -13,7 +13,7 @@ Outputs compact, batched, token-efficient reports (tokens/secrets redacted):
 Modes:
     local-env      Local server configured with .env
     local-example  Local server configured with .env.example
-    deployed       Remote deployment (default https://tomato-hb7f.onrender.com)
+    deployed       Remote deployment (default https://tomato-0i3x.onrender.com)
 
 Load levels:
     low       10 riders, 2 restaurants, 5 customers, 20 orders (<50 traffic)
@@ -64,7 +64,7 @@ except ImportError:
     dotenv_values = None  # type: ignore[assignment]
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DEPLOYED_URL = "https://tomato-hb7f.onrender.com"
+DEFAULT_DEPLOYED_URL = "https://tomato-0i3x.onrender.com"
 DEFAULT_WEBHOOK_SECRET = "whsec_aiopen_r2_test"
 
 # Isolated coordinate zones (>50 km apart, well beyond max 25 km dispatch radius)
@@ -1686,9 +1686,25 @@ async def run_expiry_reassignment_test(
         latency_ms=(time.perf_counter() - t0) * 1000.0,
     )
     if reassigned_offer:
-        await tracked_request(client, rec, phase="expiry", method="POST", url=f"/api/riders/{second_rider['id']}/offers/{reassigned_offer}/accept", label="/api/riders/:id/offers/:offerId/accept", expected_statuses={200}, headers=second_hdr)
-        await tracked_request(client, rec, phase="expiry", method="POST", url=f"/api/orders/{oid}/status", label="/api/orders/:id/status [PICKED_UP]", expected_statuses={200, 409}, headers=second_hdr, json_body={"status": "PICKED_UP"})
-        await tracked_request(client, rec, phase="expiry", method="POST", url=f"/api/orders/{oid}/status", label="/api/orders/:id/status [DELIVERED]", expected_statuses={200, 409}, headers=second_hdr, json_body={"status": "DELIVERED"})
+        acc_r, _, _, _ = await tracked_request(
+            client, rec, phase="expiry", method="POST",
+            url=f"/api/riders/{second_rider['id']}/offers/{reassigned_offer}/accept",
+            label="/api/riders/:id/offers/:offerId/accept",
+            expected_statuses={200}, headers=second_hdr,
+        )
+        if acc_r and acc_r.status_code == 200:
+            await tracked_request(
+                client, rec, phase="expiry", method="POST",
+                url=f"/api/orders/{oid}/status",
+                label="/api/orders/:id/status [PICKED_UP]",
+                expected_statuses={200, 409}, headers=second_hdr, json_body={"status": "PICKED_UP"},
+            )
+            await tracked_request(
+                client, rec, phase="expiry", method="POST",
+                url=f"/api/orders/{oid}/status",
+                label="/api/orders/:id/status [DELIVERED]",
+                expected_statuses={200, 409}, headers=second_hdr, json_body={"status": "DELIVERED"},
+            )
 
 
 async def run_offline_detection_test(
@@ -1755,9 +1771,15 @@ async def run_offline_detection_test(
     )
     if winner:
         _, cand, hdr, off_id = winner
-        await tracked_request(client, rec, phase="offline", method="POST", url=f"/api/riders/{cand['id']}/offers/{off_id}/accept", label="/api/riders/:id/offers/:offerId/accept", expected_statuses={200}, headers=hdr)
-        await tracked_request(client, rec, phase="offline", method="POST", url=f"/api/orders/{oid}/status", label="/api/orders/:id/status [PICKED_UP]", expected_statuses={200}, headers=hdr, json_body={"status": "PICKED_UP"})
-        await tracked_request(client, rec, phase="offline", method="POST", url=f"/api/orders/{oid}/status", label="/api/orders/:id/status [DELIVERED]", expected_statuses={200}, headers=hdr, json_body={"status": "DELIVERED"})
+        acc_r, _, _, _ = await tracked_request(
+            client, rec, phase="offline", method="POST",
+            url=f"/api/riders/{cand['id']}/offers/{off_id}/accept",
+            label="/api/riders/:id/offers/:offerId/accept",
+            expected_statuses={200}, headers=hdr,
+        )
+        if acc_r and acc_r.status_code == 200:
+            await tracked_request(client, rec, phase="offline", method="POST", url=f"/api/orders/{oid}/status", label="/api/orders/:id/status [PICKED_UP]", expected_statuses={200}, headers=hdr, json_body={"status": "PICKED_UP"})
+            await tracked_request(client, rec, phase="offline", method="POST", url=f"/api/orders/{oid}/status", label="/api/orders/:id/status [DELIVERED]", expected_statuses={200}, headers=hdr, json_body={"status": "DELIVERED"})
 
 
 # ---------------------------------------------------------------------------
@@ -1817,6 +1839,7 @@ async def run_load_benchmark(
     customers = actors["customers"]
     rider_ids = [r["id"] for r in riders]
     order_ids: list[str] = []
+    own_order_ids: set[str] = set()
 
     order_riders: dict[str, str] = {}
     rider_in_flight: dict[str, int] = {r["id"]: 0 for r in riders}
@@ -1953,6 +1976,7 @@ async def run_load_benchmark(
                 return
             oid = bc["id"]
             order_ids.append(oid)
+            own_order_ids.add(oid)
             order_create_ts[oid] = t_c
 
             if sse_attached < sse_streams:
@@ -1996,9 +2020,13 @@ async def run_load_benchmark(
                 return
             except asyncio.TimeoutError:
                 elapsed = time.perf_counter() - t_start
+                own_asgn = sum(1 for o in order_riders if o in own_order_ids)
+                own_del = len(delivered_orders & own_order_ids)
+                ext_del = len(delivered_orders - own_order_ids)
+                ext_note = f" ext_del={ext_del}" if ext_del else ""
                 print(
                     f"  [+{elapsed:5.1f}s] ready={submitted}/{orders_n} "
-                    f"assigned={len(order_riders)} delivered={len(delivered_orders)} "
+                    f"assigned={own_asgn} delivered={own_del}{ext_note} "
                     f"dbl={len(double_assignments)} cap_err={len(capacity_violations)}"
                 )
 
@@ -2027,7 +2055,7 @@ async def run_load_benchmark(
     submit_s = time.perf_counter() - t_start
     print(f"  All order submissions finished in {submit_s:.1f}s (ready={submitted}/{orders_n}). Waiting up to {deadline_s}s total...")
 
-    while len(delivered_orders) < submitted and (time.perf_counter() - t_start) < deadline_s:
+    while len(delivered_orders & set(order_ready_ts)) < submitted and (time.perf_counter() - t_start) < deadline_s:
         await asyncio.sleep(1.0)
 
     total_s = time.perf_counter() - t_start
@@ -2043,15 +2071,19 @@ async def run_load_benchmark(
         raw_sse = await asyncio.gather(*sse_tasks, return_exceptions=True)
         sse_results = [s for s in raw_sse if isinstance(s, dict)]
 
+    own_assigned = {o: r for o, r in order_riders.items() if o in own_order_ids}
+    own_delivered = delivered_orders & own_order_ids
+    ext_delivered = delivered_orders - own_order_ids
+
     assign_lats = [
         (order_accepted_ts[o] - order_ready_ts[o]) * 1000.0
-        for o in order_accepted_ts
-        if o in order_ready_ts
+        for o in own_assigned
+        if o in order_accepted_ts and o in order_ready_ts
     ]
     e2e_lats = [
         (order_delivered_ts[o] - order_create_ts[o]) * 1000.0
-        for o in order_delivered_ts
-        if o in order_create_ts
+        for o in own_delivered
+        if o in order_delivered_ts and o in order_create_ts
     ]
     load_buckets = rec.export_buckets("load")
     total_reqs = sum(b["count"] for b in load_buckets)
@@ -2076,13 +2108,14 @@ async def run_load_benchmark(
         "orders_requested": orders_n,
         "orders_created": len(order_ids),
         "orders_ready": submitted,
-        "orders_assigned": len(order_riders),
-        "orders_delivered": len(delivered_orders),
+        "orders_assigned": len(own_assigned),
+        "orders_delivered": len(own_delivered),
+        "external_orders_delivered": len(ext_delivered),
         "double_assignments": len(double_assignments),
         "capacity_violations": len(capacity_violations),
         "submit_duration_s": round(submit_s, 2),
         "total_duration_s": round(total_s, 2),
-        "orders_per_sec": round(len(delivered_orders) / total_s, 2) if total_s > 0 else 0.0,
+        "orders_per_sec": round(len(own_delivered) / total_s, 2) if total_s > 0 else 0.0,
         "total_http_requests": total_reqs,
         "http_req_per_sec": round(total_reqs / total_s, 2) if total_s > 0 else 0.0,
         "http_errors": total_errs,
@@ -2107,9 +2140,14 @@ async def run_load_benchmark(
     )
     rec.add_check(
         suite="load", name="all_orders_delivered_in_deadline", endpoint="load",
-        passed=len(delivered_orders) == orders_n,
+        passed=len(own_delivered) == orders_n,
         expected=f"{orders_n}/{orders_n} in {deadline_s}s",
-        got=f"{len(delivered_orders)}/{orders_n} in {total_s:.1f}s ({summary['orders_per_sec']} orders/s, errs={total_errs}, timeouts={total_timeouts})",
+        got=(
+            f"{len(own_delivered)}/{orders_n} in {total_s:.1f}s "
+            f"({summary['orders_per_sec']} orders/s, errs={total_errs}, timeouts={total_timeouts}"
+            + (f", ext_del={len(ext_delivered)}" if ext_delivered else "")
+            + ")"
+        ),
     )
     return summary, order_ids, rider_ids
 
@@ -2349,11 +2387,13 @@ def render_markdown_report(report: dict[str, Any]) -> str:
     ls = report.get("load_summary")
     if ls and not ls.get("aborted"):
         p = ls["params"]
+        ext = ls.get("external_orders_delivered", 0)
+        ext_txt = f", external_delivered `{ext}`" if ext else ""
         lines.extend([
             "",
             "## Load Summary",
             f"- **Config:** `{p['riders']}r / {p['restaurants']}rest / {p['customers']}c / {p['orders']} orders` (conc={p['order_concurrency']}, deadline={p['deadline_s']}s, sse={p['sse_streams']})",
-            f"- **Result:** ready `{ls['orders_ready']}/{ls['orders_requested']}`, assigned `{ls['orders_assigned']}`, delivered `{ls['orders_delivered']}` in `{ls['total_duration_s']}s` (**`{ls['orders_per_sec']} orders/s`**, `{ls['http_req_per_sec']} req/s`)",
+            f"- **Result:** ready `{ls['orders_ready']}/{ls['orders_requested']}`, assigned `{ls['orders_assigned']}`, delivered `{ls['orders_delivered']}`{ext_txt} in `{ls['total_duration_s']}s` (**`{ls['orders_per_sec']} orders/s`**, `{ls['http_req_per_sec']} req/s`)",
             f"- **Invariants:** double_assignments=`{ls['double_assignments']}`, capacity_violations=`{ls['capacity_violations']}`, http_errors=`{ls['http_errors']}`, timeouts=`{ls['http_timeouts']}`",
             f"- **Seed:** single_shot_ok=`{ls['seed']['single_shot_ok']}` (`{ls['seed']['single_shot_ms']}ms`), fallback=`{ls['seed']['used_fallback']}`",
             f"- **Assignment latency (`ready→accepted`):** p50=`{ls['assignment_latency_ms']['p50']}ms` / p95=`{ls['assignment_latency_ms']['p95']}ms` / max=`{ls['assignment_latency_ms']['max']}ms`",
@@ -2560,9 +2600,9 @@ async def async_main(args: argparse.Namespace) -> int:
             except subprocess.TimeoutExpired:
                 server_proc.kill()
                 server_proc.wait(timeout=5)
-            if server_log_fp is not None:
-                server_log_fp.close()
-                server_log_fp = None
+        if server_log_fp is not None:
+            server_log_fp.close()
+            server_log_fp = None
 
     report: dict[str, Any] = {
         "meta": {
