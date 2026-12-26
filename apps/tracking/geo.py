@@ -70,6 +70,33 @@ def update_rider_location(rider_id: str, lat: float, lng: float) -> RiderLocatio
     return payload
 
 
+def update_rider_locations_batch(
+    entries: list[tuple[str, float, float]],
+) -> list[RiderLocation]:
+    """Write multiple rider coordinates and heartbeats in a single Redis pipeline."""
+    if not entries:
+        return []
+    client = get_redis_client()
+    now_ts = time.time()
+    ttl = int(settings.RIDER_HEARTBEAT_TTL_SECONDS)
+    payloads: list[RiderLocation] = []
+    pipe = client.pipeline(transaction=False)
+    for rider_id, lat, lng in entries:
+        rid = str(rider_id)
+        payload: RiderLocation = {
+            "rider_id": rid,
+            "lat": float(lat),
+            "lng": float(lng),
+            "updated_at": now_ts,
+        }
+        payloads.append(payload)
+        # Redis GEO uses (longitude, latitude)
+        pipe.geoadd(RIDERS_GEO_KEY, (float(lng), float(lat), rid))
+        pipe.set(_hb_key(rid), json.dumps(payload), ex=ttl)
+    pipe.execute()
+    return payloads
+
+
 def get_rider_location(rider_id: str) -> RiderLocation | None:
     """Return latest rider location if online (heartbeat present), else None."""
     client = get_redis_client()

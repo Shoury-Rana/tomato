@@ -125,7 +125,7 @@ See [DECISIONS_AND_TRADEOFFS.md](DECISIONS_AND_TRADEOFFS.md) for rejected altern
 
 ## 8. Deployment Architecture
 
-- **Web / ASGI Host:** Render Free (`https://tomato-hb7f.onrender.com/`), single instance, `--workers 1`.
+- **Web / ASGI Host:** Render Free (`https://tomato-0i3x.onrender.com/`), single instance, `--workers 1`.
 - **Database:** Neon Free PostgreSQL (pooled `-pooler.` URL for runtime `DATABASE_URL`; optional direct URL via `MIGRATION_DATABASE_URL` during `build.sh`).
 - **Redis:** Upstash Free Redis (`rediss://` TLS URL via `REDIS_URL`).
 - **Python Packaging:** `build.sh` installs `uv` if absent, installs managed Python 3.15 into `$PWD/.uv-python` (so Render ships the interpreter inside the runtime artifact), runs `uv sync --frozen --link-mode=copy`, and runs `manage.py migrate --noinput`.

@@ -1,6 +1,6 @@
 # Tomato Live — Deployment and Configuration
 
-Reflects the actual Render Free + Neon Free + Upstash Free deployment at `https://tomato-hb7f.onrender.com/`. No secrets or credentials are included.
+Reflects the actual Render Free + Neon Free + Upstash Free deployment at `https://tomato-0i3x.onrender.com/`. No secrets or credentials are included.
 
 ---
 

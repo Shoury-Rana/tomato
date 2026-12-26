@@ -19,7 +19,7 @@ from apps.accounts.serializers import (
     EvalActorsResponseSerializer,
 )
 from apps.common.exceptions import error_response
-from apps.tracking.geo import update_rider_location
+from apps.tracking.geo import update_rider_locations_batch
 
 
 def _issue_access_token(user: User) -> str:
@@ -57,87 +57,103 @@ class EvalActorsView(APIView):
         batch_tag = uuid.uuid4().hex[:8]
         now = timezone.now()
 
-        riders_out = []
-        restaurants_out = []
-        customers_out = []
+        users_to_create: list[User] = []
+        riders_to_create: list[Rider] = []
+        restaurants_to_create: list[Restaurant] = []
+        customers_to_create: list[Customer] = []
+        geo_entries: list[tuple[str, float, float]] = []
+
+        riders_out: list[dict] = []
+        restaurants_out: list[dict] = []
+        customers_out: list[dict] = []
+
+        for i in range(data["riders"]):
+            # Place riders near the target coordinate (~0-500m jitter)
+            lat = base_lat + random.uniform(-0.004, 0.004)
+            lng = base_lng + random.uniform(-0.004, 0.004)
+            user = User(
+                username=f"eval_rider_{batch_tag}_{i}_{uuid.uuid4().hex[:6]}",
+                role=UserRole.RIDER,
+            )
+            user.set_unusable_password()
+            rider = Rider(
+                user=user,
+                capacity=rider_capacity,
+                active_orders_count=0,
+                reserved_orders_count=0,
+                last_lat=lat,
+                last_lng=lng,
+                last_seen_at=now,
+            )
+            users_to_create.append(user)
+            riders_to_create.append(rider)
+            geo_entries.append((str(rider.id), lat, lng))
+            riders_out.append(
+                {
+                    "id": str(rider.id),
+                    "token": _issue_access_token(user),
+                    "capacity": rider.capacity,
+                }
+            )
+
+        for i in range(data["restaurants"]):
+            lat = base_lat + random.uniform(-0.003, 0.003)
+            lng = base_lng + random.uniform(-0.003, 0.003)
+            user = User(
+                username=f"eval_rest_{batch_tag}_{i}_{uuid.uuid4().hex[:6]}",
+                role=UserRole.RESTAURANT,
+            )
+            user.set_unusable_password()
+            restaurant = Restaurant(
+                owner=user,
+                name=f"Eval Restaurant {batch_tag}-{i}",
+                lat=lat,
+                lng=lng,
+            )
+            users_to_create.append(user)
+            restaurants_to_create.append(restaurant)
+            restaurants_out.append(
+                {
+                    "id": str(restaurant.id),
+                    "token": _issue_access_token(user),
+                }
+            )
+
+        for i in range(data["customers"]):
+            lat = base_lat + random.uniform(-0.005, 0.005)
+            lng = base_lng + random.uniform(-0.005, 0.005)
+            user = User(
+                username=f"eval_cust_{batch_tag}_{i}_{uuid.uuid4().hex[:6]}",
+                role=UserRole.CUSTOMER,
+            )
+            user.set_unusable_password()
+            customer = Customer(
+                user=user,
+                default_lat=lat,
+                default_lng=lng,
+            )
+            users_to_create.append(user)
+            customers_to_create.append(customer)
+            customers_out.append(
+                {
+                    "id": str(customer.id),
+                    "token": _issue_access_token(user),
+                }
+            )
 
         with transaction.atomic():
-            for i in range(data["riders"]):
-                # Place riders near the target coordinate (~0-500m jitter)
-                lat = base_lat + random.uniform(-0.004, 0.004)
-                lng = base_lng + random.uniform(-0.004, 0.004)
-                user = User.objects.create(
-                    username=f"eval_rider_{batch_tag}_{i}_{uuid.uuid4().hex[:6]}",
-                    role=UserRole.RIDER,
-                )
-                user.set_unusable_password()
-                user.save(update_fields=["password"])
-                rider = Rider.objects.create(
-                    user=user,
-                    capacity=rider_capacity,
-                    active_orders_count=0,
-                    last_lat=lat,
-                    last_lng=lng,
-                    last_seen_at=now,
-                )
-                riders_out.append(
-                    {
-                        "id": str(rider.id),
-                        "token": _issue_access_token(user),
-                        "capacity": rider.capacity,
-                        "_lat": lat,
-                        "_lng": lng,
-                    }
-                )
+            if users_to_create:
+                User.objects.bulk_create(users_to_create)
+            if riders_to_create:
+                Rider.objects.bulk_create(riders_to_create)
+            if restaurants_to_create:
+                Restaurant.objects.bulk_create(restaurants_to_create)
+            if customers_to_create:
+                Customer.objects.bulk_create(customers_to_create)
 
-            for i in range(data["restaurants"]):
-                lat = base_lat + random.uniform(-0.003, 0.003)
-                lng = base_lng + random.uniform(-0.003, 0.003)
-                user = User.objects.create(
-                    username=f"eval_rest_{batch_tag}_{i}_{uuid.uuid4().hex[:6]}",
-                    role=UserRole.RESTAURANT,
-                )
-                user.set_unusable_password()
-                user.save(update_fields=["password"])
-                restaurant = Restaurant.objects.create(
-                    owner=user,
-                    name=f"Eval Restaurant {batch_tag}-{i}",
-                    lat=lat,
-                    lng=lng,
-                )
-                restaurants_out.append(
-                    {
-                        "id": str(restaurant.id),
-                        "token": _issue_access_token(user),
-                    }
-                )
-
-            for i in range(data["customers"]):
-                lat = base_lat + random.uniform(-0.005, 0.005)
-                lng = base_lng + random.uniform(-0.005, 0.005)
-                user = User.objects.create(
-                    username=f"eval_cust_{batch_tag}_{i}_{uuid.uuid4().hex[:6]}",
-                    role=UserRole.CUSTOMER,
-                )
-                user.set_unusable_password()
-                user.save(update_fields=["password"])
-                customer = Customer.objects.create(
-                    user=user,
-                    default_lat=lat,
-                    default_lng=lng,
-                )
-                customers_out.append(
-                    {
-                        "id": str(customer.id),
-                        "token": _issue_access_token(user),
-                    }
-                )
-
-        # Register seeded riders in Redis GEO after DB commit
-        for r in riders_out:
-            lat = r.pop("_lat")
-            lng = r.pop("_lng")
-            update_rider_location(r["id"], lat, lng)
+        # Register seeded riders in Redis GEO in a single pipeline after DB commit
+        if geo_entries:
+            update_rider_locations_batch(geo_entries)
 
         return Response(
             {

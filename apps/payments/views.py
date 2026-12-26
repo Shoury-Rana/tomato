@@ -101,7 +101,10 @@ class PaymentWebhookView(APIView):
                 )
 
                 now = timezone.now()
-                if event_type == "payment.succeeded":
+                if (
+                    event_type == "payment.succeeded"
+                    and order.payment_status != PaymentStatus.SUCCEEDED
+                ):
                     from_status = order.status
                     order.payment_status = PaymentStatus.SUCCEEDED
                     update_fields = ["payment_status", "updated_at"]
@@ -121,7 +124,10 @@ class PaymentWebhookView(APIView):
                     )
                     oid = str(order.id)
                     transaction.on_commit(lambda: _publish_status_event(oid))
-                elif event_type == "payment.failed":
+                elif (
+                    event_type == "payment.failed"
+                    and order.payment_status != PaymentStatus.SUCCEEDED
+                ):
                     order.payment_status = PaymentStatus.FAILED
                     order.save(update_fields=["payment_status", "updated_at"])
 

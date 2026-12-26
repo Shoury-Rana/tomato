@@ -1,10 +1,10 @@
 """Rider location ingestion and async SSE live tracking views."""
 
 import asyncio
-import json
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.db import close_old_connections
 from django.http import JsonResponse, StreamingHttpResponse
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
@@ -123,9 +123,18 @@ def _authenticate_bearer_sync(auth_header: str):
         return user, None
     except (InvalidToken, TokenError) as exc:
         return None, ("UNAUTHORIZED", f"Invalid or expired token: {exc}", 401)
+    finally:
+        close_old_connections()
 
 
 def _load_order_and_snapshot_sync(order_id, user):
+    try:
+        return _load_order_and_snapshot_inner(order_id, user)
+    finally:
+        close_old_connections()
+
+
+def _load_order_and_snapshot_inner(order_id, user):
     order = (
         Order.objects.select_related("customer", "restaurant", "assigned_rider")
         .filter(id=order_id)
@@ -192,15 +201,23 @@ async def order_track_sse_view(request, order_id):
     if auth_err:
         return _json_error(*auth_err)
 
-    snapshot, err = await sync_to_async(_load_order_and_snapshot_sync)(order_id, user)
-    if err:
-        return _json_error(*err)
-
     oid = str(order_id)
     keepalive_seconds = float(settings.SSE_KEEPALIVE_SECONDS)
 
+    # Subscribe before reading the snapshot so no event is missed in between.
+    queue = event_hub.subscribe(oid)
+    try:
+        snapshot, err = await sync_to_async(_load_order_and_snapshot_sync)(
+            order_id, user
+        )
+    except BaseException:
+        event_hub.unsubscribe(oid, queue)
+        raise
+    if err:
+        event_hub.unsubscribe(oid, queue)
+        return _json_error(*err)
+
     async def event_stream():
-        queue = event_hub.subscribe(oid)
         try:
             yield format_sse("snapshot", snapshot)
             if snapshot["status"] in {OrderStatus.DELIVERED, OrderStatus.CANCELLED}:

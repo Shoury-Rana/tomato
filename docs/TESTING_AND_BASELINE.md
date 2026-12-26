@@ -69,7 +69,7 @@ Latest local result: **`20/20` passed in `3.616s`**; OpenAPI validation **`0` er
 
 ---
 
-## 3. Live Deployment Verification (`https://tomato-hb7f.onrender.com/`)
+## 3. Live Deployment Verification (`https://tomato-0i3x.onrender.com/`)
 
 Verified via a one-off async `httpx` script against the deployed Render Free + Neon Free + Upstash Free service.
 

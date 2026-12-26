@@ -148,13 +148,14 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
 
         chosen_rider = None
         chosen_distance = 0.0
+        excluded_ids = set(already_offered_ids)
         for radius_km in settings.DISPATCH_RADIUS_STEPS_KM:
             candidates = find_nearest_online_riders(
                 lat=order.restaurant.lat,
                 lng=order.restaurant.lng,
                 radius_km=radius_km,
                 limit=50,
-                exclude_ids=already_offered_ids,
+                exclude_ids=excluded_ids,
             )
             if not candidates:
                 continue
@@ -176,6 +177,7 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
                     break
             if chosen_rider is not None:
                 break
+            excluded_ids.update(candidate_ids)
 
         if chosen_rider is None:
             DispatchJob.objects.create(
@@ -187,17 +189,19 @@ def create_next_offer_for_order(order_id) -> DispatchOffer | None:
 
         expires_at = now + offer_ttl
         try:
-            # Reserve capacity atomically alongside creating the PENDING offer
-            chosen_rider.reserved_orders_count += 1
-            chosen_rider.save(update_fields=["reserved_orders_count"])
+            # Use a savepoint so IntegrityError does not abort the outer transaction
+            with transaction.atomic():
+                # Reserve capacity atomically alongside creating the PENDING offer
+                chosen_rider.reserved_orders_count += 1
+                chosen_rider.save(update_fields=["reserved_orders_count"])
 
-            offer = DispatchOffer.objects.create(
-                order=order,
-                rider=chosen_rider,
-                status=OfferStatus.PENDING,
-                distance_km=chosen_distance,
-                expires_at=expires_at,
-            )
+                offer = DispatchOffer.objects.create(
+                    order=order,
+                    rider=chosen_rider,
+                    status=OfferStatus.PENDING,
+                    distance_km=chosen_distance,
+                    expires_at=expires_at,
+                )
         except IntegrityError:
             DispatchJob.objects.create(
                 order=order,
