@@ -44,9 +44,10 @@ sequenceDiagram
     API-->>Provider: 200 {"status": "processed"}
 ```
 
-- Signature verification (`verify_webhook_signature` in [apps/payments/verifier.py](../apps/payments/verifier.py)) parses `t=<unix>,v1=<hex>`, rejects `|now - t| > PAYMENT_WEBHOOK_TOLERANCE_SECONDS` (`300s`), and compares `HMAC-SHA256(secret, "<t>." + raw_body)` using constant-time `hmac.compare_digest`.
+- Signature verification (`verify_webhook_signature` in [apps/payments/verifier.py](../apps/payments/verifier.py)) parses `t=<unix>,v1=<hex>`, rejects `|now - t| > PAYMENT_WEBHOOK_TOLERANCE_SECONDS` (`300s`, covering both past and future skew), and compares `HMAC-SHA256(secret, "<t>." + raw_body)` using constant-time `hmac.compare_digest`.
 - Duplicate `event_id` races are handled by catching `IntegrityError` on `PaymentEvent.event_id`'s unique constraint and returning `200 {"status": "already_processed"}`.
-- `payment.failed` sets `order.payment_status = FAILED` without changing `order.status`.
+- `payment.succeeded` on a `CANCELLED` order records `payment_status = SUCCEEDED` without resurrecting `order.status`.
+- `payment.failed` sets `order.payment_status = FAILED` (unless already `SUCCEEDED`) without changing `order.status`.
 
 ---
 
@@ -126,9 +127,9 @@ sequenceDiagram
     end
 ```
 
-- **No riders available:** `create_next_offer_for_order` enqueues a retry `DispatchJob(DISPATCH_ORDER)` with `run_at = now + DISPATCH_RETRY_BACKOFF_SECONDS` (`5s`).
-- **Late accept of expired offer:** `accept_offer` updates `offer.status = EXPIRED`, decrements `reserved_orders_count`, enqueues a new `DISPATCH_ORDER` job, commits, and then raises `409 OFFER_EXPIRED` after the transaction exits.
-- **Offer rejection:** `reject_offer()` (service-level, tested in [tests_audit.py](../apps/dispatch/tests_audit.py)) marks `REJECTED`, decrements `reserved_orders_count`, and re-enqueues `DISPATCH_ORDER`.
+- **No riders available:** `create_next_offer_for_order` enqueues a retry `DispatchJob(DISPATCH_ORDER)` with exponential backoff `(1, 1, 2, 2, 4, 6, 12) × DISPATCH_RETRY_BACKOFF_SECONDS` (default `5s`, capped at `60s`), stopping cleanly at `MAX_DISPATCH_ATTEMPTS = 10` (~`260s` across retries) or `MAX_DISPATCH_AGE_SECONDS = 600`.
+- **Late accept of expired offer:** `accept_offer` updates `offer.status = EXPIRED`, decrements `reserved_orders_count`, enqueues a new `DISPATCH_ORDER` job, registers `transaction.on_commit(notify_worker)`, commits, and then raises `409 OFFER_EXPIRED` after the transaction exits.
+- **Offer rejection:** `reject_offer()` (service-level, tested in [tests_audit.py](../apps/dispatch/tests_audit.py)) marks `REJECTED`, decrements `reserved_orders_count`, re-enqueues `DISPATCH_ORDER`, and wakes the worker via `transaction.on_commit(notify_worker)`.
 
 ---
 
@@ -137,7 +138,7 @@ sequenceDiagram
 Inside `transition_order_status` ([apps/orders/state_machine.py](../apps/orders/state_machine.py)):
 1. Sets `order.status = CANCELLED`, `cancelled_at = now`, logs `OrderEvent`.
 2. Calls `release_pending_offers_for_order(order, new_status=OfferStatus.CANCELLED, now=now)` which locks affected riders in ascending UUID order, marks open offers `CANCELLED`, and decrements each rider's `reserved_orders_count`.
-3. Marks pending `DispatchJob` rows for the order `DONE`.
+3. Marks `JobStatus.PENDING` `DispatchJob` rows for the order `JobStatus.DONE`.
 4. If `order.assigned_rider_id` is set, locks the `Rider` and decrements `active_orders_count`.
 5. Publishes terminal `order.status` event on commit.
 

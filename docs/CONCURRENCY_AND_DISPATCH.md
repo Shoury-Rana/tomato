@@ -10,7 +10,7 @@ Marking an order `READY` must **never** perform rider search or offer creation i
 
 - **Durability:** If the process crashes or Redis blips right after commit, the job still exists in PostgreSQL.
 - **Latency:** The HTTP response returns immediately without waiting on Redis `GEOSEARCH`, rider lock contention, or offer creation.
-- **Low idle wake latency:** `transaction.on_commit(notify_worker)` sets an in-process `threading.Event`, waking the background worker thread immediately without waiting for the `0.5s` poll interval.
+- **Low idle wake latency:** `transaction.on_commit(notify_worker)` sets an in-process `threading.Event`, waking the background worker thread immediately without waiting for the `0.5s` poll interval. The same immediate wake is also registered on commit when `reject_offer` or a late-expired `accept_offer` enqueues a reassignment job.
 
 ---
 
@@ -74,7 +74,9 @@ In `create_next_offer_for_order(order_id)` ([apps/dispatch/services.py](../apps/
    ```
    Using `skip_locked=True` prevents two concurrent dispatch workers from blocking on the same rider when many orders become `READY` simultaneously.
 7. Picks the closest available candidate, atomically increments `chosen_rider.reserved_orders_count += 1`, inserts `DispatchOffer(status=PENDING, expires_at=now+30s)`, and inserts `DispatchJob(EXPIRE_OFFER, run_at=expires_at)`.
-8. If no rider is free in any radius step, inserts a retry `DispatchJob(DISPATCH_ORDER, run_at=now+5s)`.
+8. If no rider is free in any radius step:
+   - Checks retry caps: **`MAX_DISPATCH_ATTEMPTS = 10`** or **`MAX_DISPATCH_AGE_SECONDS = 600`** (`10 minutes` after `ready_at` / `created_at`). Once either cap is reached, logs a warning and stops scheduling retries.
+   - Otherwise inserts a retry `DispatchJob(DISPATCH_ORDER)` using exponential backoff `_RETRY_BACKOFF_MULTIPLIERS = (1, 1, 2, 2, 4, 6, 12)` multiplied by `DISPATCH_RETRY_BACKOFF_SECONDS` (default `5s`), capped at `max(60, base)` seconds (`5, 5, 10, 10, 20, 30, 60, 60, 60` = **`260s`** total across retries before attempt 10 stops).
 
 ### Interaction of `active_orders_count` and `reserved_orders_count`
 
@@ -117,8 +119,8 @@ Order  →  Rider (ascending UUID if multiple)  →  DispatchOffer
 
 ### Deferred Exception Pattern on Late/Expired Accept
 In `accept_offer`, if an offer is discovered to be expired (`expires_at <= now`), the order is no longer `READY`, or the order is already assigned:
-- The service updates the offer status (`EXPIRED`/`CANCELLED`), decrements `rider.reserved_orders_count`, and (when expired on an unassigned `READY` order) inserts a new `DISPATCH_ORDER` job.
-- It stores the `AppAPIError` in `deferred_error` and raises it **after** exiting `with transaction.atomic():`. This ensures PostgreSQL **commits** the cleanup and reservation release instead of rolling it back on exception.
+- The service updates the offer status (`EXPIRED`/`CANCELLED`), decrements `rider.reserved_orders_count`, and (when expired on an unassigned `READY` order) inserts a new `DISPATCH_ORDER` job and schedules `transaction.on_commit(notify_worker)`.
+- It stores the `AppAPIError` in `deferred_error` and raises it **after** exiting `with transaction.atomic():`. This ensures PostgreSQL **commits** the cleanup, reservation release, and reassignment job (and wakes the worker on commit) instead of rolling it back on exception.
 
 ---
 

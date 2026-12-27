@@ -1,5 +1,9 @@
 """Phase 4 audit tests: security, SSE, cancellation, leases, reservations, AI support."""
 
+import hashlib
+import hmac
+import json
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import timedelta
@@ -21,6 +25,7 @@ from apps.dispatch.models import (
     OfferStatus,
 )
 from apps.dispatch.services import (
+    MAX_DISPATCH_ATTEMPTS,
     accept_offer,
     create_next_offer_for_order,
     reject_offer,
@@ -373,6 +378,206 @@ class AuditIntegrationTests(TestCase):
             res_fb = answer_support_question(order, "Where is my order?")
             self.assertEqual(res_fb["mode"], "deterministic_fallback")
             self.assertEqual(res_fb["status"], "ACCEPTED")
+
+    @override_settings(PAYMENT_WEBHOOK_SECRET="whsec_aiopen_r2_test")
+    def test_order_omitted_total_numeric_price_and_ready_cancel_releases_reservation(self):
+        actors = self._seed(riders=1, restaurants=1, customers=1, capacity=1)
+        cust = actors["customers"][0]
+        rest = actors["restaurants"][0]
+        rider = Rider.objects.get(id=actors["riders"][0]["id"])
+        rest_obj = Restaurant.objects.get(id=rest["id"])
+        update_rider_location(str(rider.id), rest_obj.lat, rest_obj.lng)
+
+        # Omit total and pass numeric price -> server computes 2 * 125.5 = 251.0
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {cust['token']}")
+        create_resp = self.client.post(
+            "/api/orders",
+            data={
+                "restaurant_id": rest["id"],
+                "items": [{"name": "Biryani", "qty": 2, "price": 125.5}],
+                "delivery_lat": 12.98,
+                "delivery_lng": 77.60,
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=f"num-{uuid.uuid4()}",
+        )
+        self.assertEqual(create_resp.status_code, 201)
+        self.assertEqual(create_resp.data["total"], 251.0)
+        order_id = create_resp.data["id"]
+
+        # Pay via signed webhook
+        raw = json.dumps(
+            {
+                "id": f"evt_num_{uuid.uuid4().hex}",
+                "type": "payment.succeeded",
+                "data": {"order_id": order_id, "amount": 251.0},
+            }
+        ).encode("utf-8")
+        ts = int(time.time())
+        sig = hmac.new(
+            b"whsec_aiopen_r2_test", f"{ts}.".encode("utf-8") + raw, hashlib.sha256
+        ).hexdigest()
+        self.client.credentials()
+        pay_resp = self.client.post(
+            "/api/payments/webhook",
+            data=raw,
+            content_type="application/json",
+            HTTP_X_SIGNATURE=f"t={ts},v1={sig}",
+        )
+        self.assertEqual(pay_resp.status_code, 200)
+
+        # Mark READY -> dispatch worker reserves rider
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {rest['token']}")
+        ready_resp = self.client.post(
+            f"/api/orders/{order_id}/status", data={"status": "READY"}, format="json"
+        )
+        self.assertEqual(ready_resp.status_code, 200)
+        self.assertTrue(process_one_job())
+        rider.refresh_from_db()
+        self.assertEqual(rider.reserved_orders_count, 1)
+
+        # Cancel READY order via HTTP -> offer cancelled & reservation released
+        cancel_resp = self.client.post(
+            f"/api/orders/{order_id}/status", data={"status": "CANCELLED"}, format="json"
+        )
+        self.assertEqual(cancel_resp.status_code, 200)
+        rider.refresh_from_db()
+        self.assertEqual(rider.reserved_orders_count, 0)
+        self.assertEqual(
+            DispatchOffer.objects.filter(order_id=order_id, status=OfferStatus.CANCELLED).count(),
+            1,
+        )
+
+    @override_settings(PAYMENT_WEBHOOK_SECRET="whsec_aiopen_r2_test")
+    def test_payment_webhook_signature_edge_cases_and_cancelled_order(self):
+        actors = self._seed(riders=0, restaurants=1, customers=1)
+        cust = actors["customers"][0]
+        rest = actors["restaurants"][0]
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {cust['token']}")
+        order_id = self.client.post(
+            "/api/orders",
+            data={
+                "restaurant_id": rest["id"],
+                "items": [{"name": "Tea", "qty": 1, "price": "100.00"}],
+                "total": "100.00",
+                "delivery_lat": 12.98,
+                "delivery_lng": 77.60,
+            },
+            format="json",
+            HTTP_IDEMPOTENCY_KEY=f"wh-edge-{uuid.uuid4()}",
+        ).data["id"]
+
+        raw = json.dumps(
+            {
+                "id": f"evt_edge_{uuid.uuid4().hex}",
+                "type": "payment.succeeded",
+                "data": {"order_id": order_id, "amount": "100.00"},
+            }
+        ).encode("utf-8")
+
+        self.client.credentials()
+        # Missing X-Signature -> 401
+        r_missing = self.client.post("/api/payments/webhook", data=raw, content_type="application/json")
+        self.assertEqual(r_missing.status_code, 401)
+        self.assertEqual(r_missing.data["error"]["code"], "INVALID_WEBHOOK_SIGNATURE")
+
+        # Malformed X-Signature -> 401
+        r_bad = self.client.post(
+            "/api/payments/webhook",
+            data=raw,
+            content_type="application/json",
+            HTTP_X_SIGNATURE="not-valid",
+        )
+        self.assertEqual(r_bad.status_code, 401)
+
+        # Future timestamp (+600s) -> 401
+        future_ts = int(time.time()) + 600
+        future_sig = hmac.new(
+            b"whsec_aiopen_r2_test", f"{future_ts}.".encode("utf-8") + raw, hashlib.sha256
+        ).hexdigest()
+        r_future = self.client.post(
+            "/api/payments/webhook",
+            data=raw,
+            content_type="application/json",
+            HTTP_X_SIGNATURE=f"t={future_ts},v1={future_sig}",
+        )
+        self.assertEqual(r_future.status_code, 401)
+
+        # Cancel order, then deliver valid payment.succeeded -> must NOT resurrect CANCELLED order
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {cust['token']}")
+        c_resp = self.client.post(
+            f"/api/orders/{order_id}/status", data={"status": "CANCELLED"}, format="json"
+        )
+        self.assertEqual(c_resp.status_code, 200)
+
+        ts = int(time.time())
+        sig = hmac.new(
+            b"whsec_aiopen_r2_test", f"{ts}.".encode("utf-8") + raw, hashlib.sha256
+        ).hexdigest()
+        self.client.credentials()
+        ok_resp = self.client.post(
+            "/api/payments/webhook",
+            data=raw,
+            content_type="application/json",
+            HTTP_X_SIGNATURE=f"t={ts},v1={sig}",
+        )
+        self.assertEqual(ok_resp.status_code, 200)
+        order = Order.objects.get(id=order_id)
+        self.assertEqual(order.payment_status, PaymentStatus.SUCCEEDED)
+        self.assertEqual(order.status, OrderStatus.CANCELLED)
+
+    def test_dispatch_stops_retrying_at_max_attempts(self):
+        cust = Customer.objects.create(user=_make_user(UserRole.CUSTOMER))
+        # Remote coordinates far from Bengaluru so no rider is within 25km
+        rest = Restaurant.objects.create(
+            owner=_make_user(UserRole.RESTAURANT), name="Far Rest", lat=45.0, lng=45.0
+        )
+        order = self._create_order(cust, rest, status=OrderStatus.READY)
+        DispatchJob.objects.create(
+            order=order, job_type=JobType.DISPATCH_ORDER, run_at=timezone.now()
+        )
+        for _ in range(MAX_DISPATCH_ATTEMPTS):
+            self.assertIsNone(create_next_offer_for_order(order.id))
+        self.assertEqual(
+            DispatchJob.objects.filter(order=order, job_type=JobType.DISPATCH_ORDER).count(),
+            MAX_DISPATCH_ATTEMPTS,
+        )
+        self.assertEqual(DispatchOffer.objects.filter(order=order).count(), 0)
+
+    def test_order_detail_role_access_and_json_404_when_debug_false(self):
+        actors = self._seed(riders=2, restaurants=1, customers=1, capacity=1)
+        rest = Restaurant.objects.get(id=actors["restaurants"][0]["id"])
+        cust = Customer.objects.get(id=actors["customers"][0]["id"])
+        r1 = actors["riders"][0]
+        r2 = actors["riders"][1]
+        update_rider_location(r1["id"], rest.lat, rest.lng)
+        update_rider_location(r2["id"], rest.lat + 0.01, rest.lng + 0.01)
+
+        order = self._create_order(cust, rest, status=OrderStatus.READY)
+        offer = create_next_offer_for_order(order.id)
+        self.assertIsNotNone(offer)
+        offered_rider = r1 if str(offer.rider_id) == r1["id"] else r2
+        other_rider = r2 if offered_rider == r1 else r1
+
+        # Owning restaurant -> 200
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {actors['restaurants'][0]['token']}")
+        self.assertEqual(self.client.get(f"/api/orders/{order.id}").status_code, 200)
+
+        # Rider with only an unaccepted PENDING offer -> 403
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {offered_rider['token']}")
+        self.assertEqual(self.client.get(f"/api/orders/{order.id}").status_code, 403)
+
+        # Accept -> assigned rider gets 200, unrelated rider gets 403
+        accept_offer(offered_rider["id"], offer.id)
+        self.assertEqual(self.client.get(f"/api/orders/{order.id}").status_code, 200)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {other_rider['token']}")
+        self.assertEqual(self.client.get(f"/api/orders/{order.id}").status_code, 403)
+
+        # Non-UUID /api/ path returns JSON error envelope when DEBUG=False
+        with override_settings(DEBUG=False, ALLOWED_HOSTS=["testserver", "localhost", "127.0.0.1"]):
+            resp_404 = self.client.get("/api/orders/not-a-uuid")
+        self.assertEqual(resp_404.status_code, 404)
+        self.assertEqual(resp_404.json()["error"]["code"], "NOT_FOUND")
 
 
 class DispatchReservationConcurrencyTests(TransactionTestCase):

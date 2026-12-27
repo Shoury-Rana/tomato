@@ -1,6 +1,6 @@
 # Tomato Live — API Reference
 
-All DRF endpoints use a **consistent error envelope** implemented by `api_exception_handler` in [apps/common/exceptions.py](../apps/common/exceptions.py):
+All DRF endpoints use a **consistent error envelope** implemented by `api_exception_handler` in [apps/common/exceptions.py](../apps/common/exceptions.py). Custom `handler404` / `handler500` handlers in [config/urls.py](../config/urls.py) also return this exact JSON envelope for unknown `/api/*` paths, non-UUID `/api/*` path params, and unhandled `/api/*` server errors when `DEBUG=false`:
 
 ```json
 {
@@ -59,7 +59,7 @@ Default authentication is `JWTAuthentication` (`Authorization: Bearer <token>`).
     "customers": [{"id": "<uuid>", "token": "<jwt>"}]
   }
   ```
-- **Side effects (synchronous):** Creates `User`, `Rider`, `Restaurant`, `Customer` rows inside `transaction.atomic()` with slight coordinate jitter around `near`. After commit, registers each rider in Redis GEO + heartbeat TTL (`update_rider_location`).
+- **Side effects (synchronous):** Bulk-creates `User`, `Rider`, `Restaurant`, `Customer` rows inside `transaction.atomic()` with slight coordinate jitter around `near`. After commit, registers all seeded riders in Redis GEO + heartbeat TTL in **one single pipeline** via `update_rider_locations_batch()`.
 
 ---
 
@@ -67,7 +67,7 @@ Default authentication is `JWTAuthentication` (`Authorization: Bearer <token>`).
 
 ### `POST /api/orders`
 - **Auth:** Bearer JWT, role **`CUSTOMER`** only (`403 FORBIDDEN` otherwise).
-- **Required Header:** `Idempotency-Key: <string>` (`400 MISSING_IDEMPOTENCY_KEY` if missing/blank).
+- **Required Header:** `Idempotency-Key: <string>` (`400 MISSING_IDEMPOTENCY_KEY` if missing/blank; max `255` chars).
 - **Request:**
   ```json
   {
@@ -78,8 +78,8 @@ Default authentication is `JWTAuthentication` (`Authorization: Bearer <token>`).
     "delivery_lng": 77.6046
   }
   ```
-  - `items`: non-empty list; `qty` `1–100`; `price >= 0.00`.
-  - `total`: optional; if supplied, **must match `sum(item.price * item.qty)`** rounded to `0.01` (`400 VALIDATION_ERROR` if mismatched). Must be `> 0`.
+  - `items`: non-empty list; `qty` `1–100` (default `1`); `price >= 0.00` (string or numeric).
+  - `total`: optional; if omitted, computed server-side; if supplied, **must match `sum(item.price * item.qty)`** rounded to `0.01` (`400 VALIDATION_ERROR` if mismatched). Must be `> 0`.
 - **Response:** `201 Created` (new order) or `200 OK` (idempotent replay). Always includes top-level `id`, `status`, and `total` (float):
   ```json
   {
@@ -106,7 +106,7 @@ Default authentication is `JWTAuthentication` (`Authorization: Bearer <token>`).
 - **Side effects (synchronous):** Inserts `Order` and initial `OrderEvent`. Catches `IntegrityError` under concurrent duplicate submits and returns the existing row if the hash matches.
 
 ### `GET /api/orders/<uuid:order_id>`
-- **Auth:** Owner `CUSTOMER`, owning `RESTAURANT`, assigned `RIDER`, or `ADMIN` (`403` otherwise, `404` if missing).
+- **Auth:** Owner `CUSTOMER`, owning `RESTAURANT`, assigned `RIDER`, or `ADMIN` (`403` otherwise, including a rider holding only an unaccepted `PENDING` offer; `404` if missing or non-UUID when `DEBUG=false`).
 - **Response (`200 OK`):** Same `OrderSerializer` payload as above.
 
 ### `POST /api/orders/<uuid:order_id>/status`
@@ -122,7 +122,7 @@ Default authentication is `JWTAuthentication` (`Authorization: Bearer <token>`).
   - Locks `Order` with `select_for_update(of=("self",))` (avoids PostgreSQL outer-join `FOR UPDATE` error on nullable `assigned_rider`).
   - Writes `OrderEvent`.
   - On `→ READY` (when unassigned): inserts `DispatchJob(DISPATCH_ORDER, run_at=now)` **in the same DB transaction** and calls `notify_worker()` on `transaction.on_commit()`. **Dispatch never executes inside the HTTP request.**
-  - On `→ DELIVERED` or `→ CANCELLED`: calls `release_pending_offers_for_order(...)`, marks pending `DispatchJob`s `DONE`, and decrements `rider.active_orders_count` if a rider was assigned.
+  - On `→ DELIVERED` or `→ CANCELLED`: calls `release_pending_offers_for_order(...)`, marks `JobStatus.PENDING` `DispatchJob`s `JobStatus.DONE`, and decrements `rider.active_orders_count` if a rider was assigned.
   - Publishes `order.status` SSE event on `transaction.on_commit()`.
 
 ---
@@ -159,7 +159,7 @@ Default authentication is `JWTAuthentication` (`Authorization: Bearer <token>`).
   }
   ```
 - **Errors:** `403 FORBIDDEN` (wrong rider), `404 OFFER_NOT_FOUND`, `409 OFFER_NOT_PENDING`, `409 OFFER_EXPIRED`, `409 ORDER_NOT_READY`, `409 ORDER_ALREADY_ASSIGNED`, `409 RIDER_AT_CAPACITY`, `409 ASSIGNMENT_CONFLICT`.
-- **Concurrency:** Executes `accept_offer()` locking `Order → Rider → DispatchOffer`. Expired/cancelled offer updates and reservation releases are committed before raising the deferred `409` error. Publishes `order.status` SSE event on commit.
+- **Concurrency:** Executes `accept_offer()` locking `Order → Rider → DispatchOffer`. Expired/cancelled offer updates and reservation releases commit before raising the deferred `409` error (and late-expired accepts wake the dispatch worker on commit). Publishes `order.status` SSE event on commit.
 
 *(Note: `reject_offer()` exists as a service function in [apps/dispatch/services.py](../apps/dispatch/services.py) and is tested, though no HTTP reject endpoint is exposed.)*
 
@@ -187,7 +187,7 @@ Default authentication is `JWTAuthentication` (`Authorization: Bearer <token>`).
 - **Auth:** Public (`AllowAny`), verified via HMAC-SHA256 header.
 - **Required Header:** `X-Signature: t=<unix_seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw_body>")>`
 - **Secret env var:** `PAYMENT_WEBHOOK_SECRET` (set to `whsec_aiopen_r2_test` for evaluation).
-- **Replay window:** `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` (default `300s`).
+- **Replay window:** `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` (default `300s`, rejecting both past and future skew).
 - **Request:**
   ```json
   {
@@ -197,9 +197,9 @@ Default authentication is `JWTAuthentication` (`Authorization: Bearer <token>`).
   }
   ```
 - **Responses:**
-  - `200 OK` (`processed`): first valid delivery; updates `payment_status=SUCCEEDED` and transitions `PLACED → ACCEPTED` atomically.
+  - `200 OK` (`processed`): first valid delivery; updates `payment_status=SUCCEEDED` and transitions `PLACED → ACCEPTED` atomically (does not resurrect `CANCELLED` orders).
   - `200 OK` (`{"status": "already_processed", "event_id": "..."}`): idempotent replay of an existing `event_id` (no side effects).
-  - `401 INVALID_WEBHOOK_SIGNATURE`: missing/malformed header, stale timestamp (`|now - t| > 300`), or bad HMAC digest.
+  - `401 INVALID_WEBHOOK_SIGNATURE`: missing/malformed header, stale/future timestamp (`|now - t| > 300`), or bad HMAC digest.
   - `400 AMOUNT_MISMATCH`: `amount != order.total` (exact `Decimal` comparison).
   - `404 ORDER_NOT_FOUND`: unknown `order_id`.
 

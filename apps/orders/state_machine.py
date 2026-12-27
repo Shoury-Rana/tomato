@@ -1,5 +1,7 @@
 """Order state machine rules and atomic transition service."""
 
+import logging
+
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import status as http_status
@@ -10,6 +12,8 @@ from apps.orders.models import Order, OrderEvent, OrderStatus, PaymentStatus
 from apps.tracking.eta import compute_order_eta
 from apps.tracking.geo import get_rider_location
 from apps.tracking.hub import event_hub
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     OrderStatus.PLACED: {OrderStatus.ACCEPTED, OrderStatus.CANCELLED},
@@ -100,7 +104,7 @@ def _publish_status_event(order_id: str) -> None:
             },
         )
     except Exception:
-        pass
+        logger.exception("Failed to publish status event for order %s", order_id)
 
 
 def transition_order_status(
@@ -120,7 +124,7 @@ def transition_order_status(
     - Enqueues DispatchJob(DISPATCH_ORDER) in the same DB tx on -> READY
     - Cancels open offers and decrements rider active_orders_count on DELIVERED/CANCELLED
     """
-    from apps.dispatch.models import DispatchJob, DispatchOffer, JobType, OfferStatus
+    from apps.dispatch.models import DispatchJob, JobStatus, JobType, OfferStatus
     from apps.dispatch.worker import notify_worker
 
     if new_status not in OrderStatus.values:
@@ -223,8 +227,8 @@ def transition_order_status(
             release_pending_offers_for_order(
                 order, new_status=OfferStatus.CANCELLED, now=now
             )
-            DispatchJob.objects.filter(order=order, status="PENDING").update(
-                status="DONE"
+            DispatchJob.objects.filter(order=order, status=JobStatus.PENDING).update(
+                status=JobStatus.DONE
             )
             if order.assigned_rider_id is not None:
                 rider = Rider.objects.select_for_update().get(

@@ -2,7 +2,7 @@
 .env
 .env.local.idea
 *.pyc
-
+.env*
 implementation_plans/
 walk_throughs/
 test_results/

@@ -13,13 +13,14 @@ Two Redis keys power live rider tracking and dispatch discovery:
 | `riders:geo` | Sorted set (GEO) | None (lazy eviction) | Member `rider_id`, score encoded from `(lng, lat)` |
 | `rider:hb:<rider_id>` | String (JSON) | `EX 60` (`RIDER_HEARTBEAT_TTL_SECONDS`) | `{"rider_id": str, "lat": float, "lng": float, "updated_at": float}` |
 
-### Location Ingestion (`update_rider_location`)
+### Location Ingestion (`update_rider_location` & `update_rider_locations_batch`)
 Riders ping `POST /api/riders/:id/location` (target cadence: every `5 seconds`). Writes use a single non-transactional pipeline:
 ```python
 pipe.geoadd("riders:geo", (float(lng), float(lat), str(rider_id)))
 pipe.set(f"rider:hb:{rider_id}", json.dumps(payload), ex=60)
 pipe.execute()
 ```
+During actor seeding (`POST /api/eval/actors`), `update_rider_locations_batch(entries)` writes all seeded riders' `GEOADD` and `SET ... EX 60` commands in **one single Redis pipeline**.
 Note Redis GEO coordinate order is **`(longitude, latitude)`**, not `(lat, lng)`.
 
 ### Offline Detection and Nearest-Rider Queries (`find_nearest_online_riders`)
@@ -28,7 +29,9 @@ Note Redis GEO coordinate order is **`(longitude, latitude)`**, not `(lat, lng)`
 3. Any candidate whose heartbeat key is missing (silent for `> 60s`) or contains invalid JSON is excluded from results and collected into `stale_ids`.
 4. If `stale_ids` is non-empty, lazily executes `ZREM riders:geo *stale_ids`.
 
-**Why PostgreSQL is not updated on every ping:** `Rider.last_lat`, `last_lng`, and `last_seen_at` are populated only during `POST /api/eval/actors`. Avoiding `UPDATE riders` on every 5s ping reduces write load on Neon Free. However, `RiderLocationView.post` *does* still query PostgreSQL for JWT user auth, the `Rider` row, and active assigned orders.
+**Why PostgreSQL is not updated on every ping:** `Rider.last_lat`, `last_lng`, and `last_seen_at` are populated only during `POST /api/eval/actors`. Avoiding `UPDATE riders` on every 5s ping reduces write load on PostgreSQL. However, `RiderLocationView.post` *does* still query PostgreSQL for JWT user auth, the `Rider` row, and active assigned orders (currently queried even when `rider.active_orders_count == 0`).
+
+**Stale GEO members note:** Because Redis sorted sets cannot attach per-member TTLs, expired riders remain in `riders:geo` (~50 bytes each) until a `GEOSEARCH` query visits that zone/rank window and evicts them via `ZREM`. Repeated load tests without `FLUSHDB` therefore show `zcard("riders:geo") > dbsize - 1` until searched or flushed.
 
 ---
 
@@ -66,18 +69,17 @@ Implemented in [apps/tracking/views.py](../apps/tracking/views.py):
 
 - Runs directly as an `async def` Django view on Uvicorn's event loop (does not consume `ThreadedASGIHandler` worker threads).
 - **Auth:** Strictly reads `Authorization: Bearer <token>` header and runs `_authenticate_bearer_sync` via `sync_to_async`. Query-string tokens are **not** supported.
-- **Authorization & initial snapshot:** `_load_order_and_snapshot_sync` verifies owner customer / owning restaurant / assigned rider / admin, reads Redis heartbeat if a rider is assigned, and computes the initial ETA.
+- **Authorization & initial snapshot:** Subscribes `queue = event_hub.subscribe(oid)` *before* running `_load_order_and_snapshot_sync` so no event can be missed between reading PostgreSQL and subscribing. Verifies owner customer / owning restaurant / assigned rider / admin, reads Redis heartbeat if a rider is assigned, and computes the initial ETA.
 - **Stream loop:**
-  1. Subscribes `queue = event_hub.subscribe(oid)`.
-  2. Immediately yields `event: snapshot`. If status is already terminal (`DELIVERED`/`CANCELLED`), returns immediately.
-  3. Loops on `await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_SECONDS)` (`15s`).
-  4. Yields `event: <type>\ndata: <json>\n\n` on message, or `: keepalive\n\n` on timeout (prevents Render/proxy idle disconnects).
-  5. Stops after emitting a terminal `order.status` event (`DELIVERED`/`CANCELLED`).
-  6. `finally: event_hub.unsubscribe(oid, queue)` cleans up on disconnect, cancellation, or completion.
+  1. Immediately yields `event: snapshot`. If status is already terminal (`DELIVERED`/`CANCELLED`), returns immediately.
+  2. Loops on `await asyncio.wait_for(queue.get(), timeout=SSE_KEEPALIVE_SECONDS)` (`15s`).
+  3. Yields `event: <type>\ndata: <json>\n\n` on message, or `: keepalive\n\n` on timeout (prevents proxy idle disconnects).
+  4. Stops after emitting a terminal `order.status` event (`DELIVERED`/`CANCELLED`).
+  5. `finally: event_hub.unsubscribe(oid, queue)` cleans up on disconnect, cancellation, or completion.
 - **Response headers:** `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`.
 
 ---
 
 ## 5. Single-Process Limitation & Multi-Instance Path
 
-Because `OrderEventHub` stores subscriber queues in Python memory, **all publishers and SSE subscribers must share the same process** (`uvicorn --workers 1`). Scaling horizontally to multiple workers or instances would require replacing `OrderEventHub.publish`/`subscribe` with a shared broker such as Redis Pub/Sub (keeping in mind Upstash Free's command quota).
+Because `OrderEventHub` stores subscriber queues in Python memory, **all publishers and SSE subscribers must share the same process** (`uvicorn --workers 1`). Scaling horizontally to multiple workers or instances would require replacing `OrderEventHub.publish`/`subscribe` with a shared broker such as Redis Pub/Sub.

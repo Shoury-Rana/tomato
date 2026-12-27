@@ -6,6 +6,7 @@ from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.db import connections
 from django.http import JsonResponse, StreamingHttpResponse
+from django.views.decorators.csrf import csrf_exempt
 from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.permissions import IsAuthenticated
@@ -195,6 +196,7 @@ def _load_order_and_snapshot_inner(order_id, user):
     return snapshot, None
 
 
+@csrf_exempt
 async def order_track_sse_view(request, order_id):
     """Async SSE stream for real-time order status, rider location, and ETA.
 

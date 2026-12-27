@@ -26,10 +26,16 @@ SYSTEM_PROMPT = (
 )
 
 
-def _deterministic_answer(order: Order, question: str) -> tuple[str, dict, list[dict]]:
-    status_data = get_order_status(order)
+def _deterministic_answer(
+    order: Order,
+    question: str,
+    *,
+    status_data: dict | None = None,
+    delay_data: dict | None = None,
+) -> tuple[str, dict, list[dict]]:
+    status_data = status_data or get_order_status(order)
     eta_data = get_rider_eta(order)
-    delay_data = classify_delay_reason(order)
+    delay_data = delay_data or classify_delay_reason(order)
 
     tool_calls = [
         {"tool": "get_order_status", "result": status_data},
@@ -67,7 +73,9 @@ def answer_support_question(order: Order, question: str) -> dict:
     status_data = get_order_status(order)
 
     if not api_key:
-        answer, delay_data, tool_calls = _deterministic_answer(order, question)
+        answer, delay_data, tool_calls = _deterministic_answer(
+            order, question, status_data=status_data, delay_data=delay_data
+        )
         return {
             "order_id": str(order.id),
             "status": status_data["status"],
@@ -135,7 +143,9 @@ def answer_support_question(order: Order, question: str) -> dict:
     except Exception as exc:
         logger.warning("LLM support call failed, using deterministic fallback: %s", exc)
 
-    answer, delay_data, tool_calls = _deterministic_answer(order, question)
+    answer, delay_data, tool_calls = _deterministic_answer(
+        order, question, status_data=status_data, delay_data=delay_data
+    )
     return {
         "order_id": str(order.id),
         "status": status_data["status"],

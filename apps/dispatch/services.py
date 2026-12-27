@@ -25,7 +25,7 @@ from apps.tracking.hub import event_hub
 
 logger = logging.getLogger(__name__)
 
-MAX_DISPATCH_ATTEMPTS = 15
+MAX_DISPATCH_ATTEMPTS = 10
 MAX_DISPATCH_AGE_SECONDS = 600  # 10 minutes after READY
 _RETRY_BACKOFF_MULTIPLIERS = (1, 1, 2, 2, 4, 6, 12)
 
@@ -344,11 +344,14 @@ def reject_offer(rider_id, offer_id) -> DispatchOffer:
         _decrement_reservation(rider)
 
         if order.status == OrderStatus.READY and order.assigned_rider_id is None:
+            from apps.dispatch.worker import notify_worker
+
             DispatchJob.objects.create(
                 order=order,
                 job_type=JobType.DISPATCH_ORDER,
                 run_at=now,
             )
+            transaction.on_commit(notify_worker)
         return offer
 
 
@@ -432,11 +435,14 @@ def accept_offer(rider_id, offer_id, actor_user=None) -> tuple[DispatchOffer, Or
                     order.status == OrderStatus.READY
                     and order.assigned_rider_id is None
                 ):
+                    from apps.dispatch.worker import notify_worker
+
                     DispatchJob.objects.create(
                         order=order,
                         job_type=JobType.DISPATCH_ORDER,
                         run_at=now,
                     )
+                    transaction.on_commit(notify_worker)
                 deferred_error = AppAPIError(
                     "Offer has expired.",
                     code="OFFER_EXPIRED",
