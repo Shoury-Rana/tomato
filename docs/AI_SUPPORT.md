@@ -51,7 +51,7 @@ Configuration uses standard OpenAI-compatible Chat Completions over `httpx` (no 
 
 - `LLM_BASE_URL` (default: `https://api.groq.com/openai/v1/chat/completions`)
 - `LLM_API_KEY` (empty by default; when unset, fallback runs directly)
-- `LLM_MODEL` (default: `llama-3.1-8b-instant`)
+- `LLM_MODEL` (default: `openai/gpt-oss-20b`)
 - `LLM_TIMEOUT_SECONDS` (default: `15`)
 
 Execution loop in `answer_support_question(order, question)`:
@@ -79,5 +79,5 @@ Execution loop in `answer_support_question(order, question)`:
 ## 6. Verification Status & Limitations
 
 - **Verified locally:** Deterministic fallback, `403` ownership check, all 11 delay classification branches, mocked 2-turn `httpx` tool-calling (confirming `tool_choice="required"`), and API-failure fallback ([tests_audit.py](../apps/dispatch/tests_audit.py)).
-- **Verified live on Render:** `POST /api/support/ask` returned `200` with **`mode=llm_tool_calling`**, `status=DELIVERED`, and `reason=DELIVERED` in `3145ms`, confirming live Groq tool-calling works.
+- **Verified live:** Confirmed live on the current Azure VM deployment (`https://tomato.shouryrana.com`) via `scripts/test_suite.py`, as well as historically on the retired Render deployment (`mode=llm_tool_calling`, `status=DELIVERED`, `3145ms`).
 - **Limitations:** No conversational memory (single-turn Q&A per request). No post-generation regex check asserting the LLM's prose matches `status_data["status"]`. Live LLM tool-calling can fail/timeout if Groq rate limits are hit (handled gracefully by deterministic fallback).

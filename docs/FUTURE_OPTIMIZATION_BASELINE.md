@@ -1,89 +1,54 @@
 # Tomato Live — Future Optimization Baseline
 
-Records the current implementation as the measured baseline before any future optimization work. **No optimizations are implemented here.**
+Records the current Azure Docker Compose deployment as the optimization baseline. **No optimizations are implemented here.**
 
 ---
 
 ## 1. Current Resource Boundaries & Constraints
 
-| Component | Current Configuration | Free-Tier / Architectural Constraint |
+| Component | Current Configuration | Constraint |
 | :--- | :--- | :--- |
-| **Render Free Web Service** | `1` Uvicorn worker, `ASGI_SYNC_EXECUTOR_WORKERS=4` | Constrained CPU/RAM, cold starts on idle, single process only |
-| **Neon Free PostgreSQL** | `CONN_MAX_AGE=60`, `CONN_HEALTH_CHECKS=True`, pooled runtime URL | Autosuspend/cold start, connection limit, remote TLS RTT |
-| **Upstash Free Redis** | `GEOADD`/`SET EX 60` on pings, `GEOSEARCH`/`MGET` on dispatch | Monthly command quota, remote TLS RTT |
-| **Dispatch Worker** | `1` daemon thread, `0.5s` poll, `60s` lease, `15s` reaper | Sequential job processing; periodic DB polling even when idle |
-| **Event Hub** | In-memory `asyncio.Queue` (`maxsize=100`) | Single-process only |
+| **Azure VM (`vps-1`)** | `Standard_B2ats_v2` (2 vCPU AMD, 1 GiB RAM + 2 GiB swap), `Malaysia West` | Burstable CPU credits; tight 1 GiB RAM shared across 4 containers + OS |
+| **Web (`web`)** | `1` Uvicorn worker, `ASGI_SYNC_EXECUTOR_WORKERS=8` | Single Python process / GIL; in-memory `OrderEventHub` |
+| **PostgreSQL (`postgres`)** | `postgres:17-alpine`, `shared_buffers=64MB`, `max_connections=40`, `CONN_MAX_AGE=60` | Tuned low to fit 1 GiB VM RAM |
+| **Redis (`redis`)** | `redis:8-alpine`, `--maxmemory 96mb`, `noeviction` | Plenty for thousands of riders, bounded to protect host RAM |
+| **Caddy (`caddy`)** | `caddy:2-alpine`, `flush_interval -1`, Cloudflare DNS-only | Direct internet scanner `404` hits reach Django unless allowlisted |
+| **Dispatch Worker** | `1` daemon thread, `0.5s` poll, `60s` lease, `15s` reaper | Sequential job processing; `2 QPS` idle polling against local Postgres |
 
 ---
 
-## 2. Observed Bottlenecks (Measured) vs. Hypothetical Concerns
+## 2. Observed Bottlenecks vs. Hypothetical Concerns
 
-### Actually Observed Bottlenecks
-1. **Remote network RTT on Render Free + Neon + Upstash (Live):**
-   - `/health` took `3208ms` initially and `1047ms` warm (vs. `12.4ms` locally).
-   - `create` / `pay` / `ready` `p50` latencies were `3213ms` / `2255ms` / `1894ms` live (vs. `746ms` / `734ms` / `687ms` locally under 100r/300o burst).
-   - Likely amplified by cross-region latency (Render vs. Neon vs. Upstash region mismatch) and cold/low CPU.
-2. **Threadpool contention under burst (Local 100r/300o):**
-   - With `20` executor threads, `100` riders polling every `2s` + `25`-wide order waves still pushed `p50` latency to `670–746ms` and `p95` to `2.5–3.6s` (even though all `300/300` completed in `44.82s` with `0` errors).
-   - On Render Free where `ASGI_SYNC_EXECUTOR_WORKERS` defaults to `4`, heavy concurrent bursts will queue faster.
-3. **Per-ping PostgreSQL queries (Code-verified):**
-   - Every `POST /api/riders/:id/location` executes:
-     1. JWT user lookup (`User.objects.get`)
-     2. `Rider.objects.filter(id=rider_id).first()`
-     3. Active `Order.objects.select_related("restaurant").filter(assigned_rider_id=..., status__in=...)`
-   - At `100` riders pinging every `5s` (`20 req/s`), that is `~60 QPS` to PostgreSQL purely for location pings.
-4. **Idle DB polling by dispatch worker (Code-verified):**
-   - When idle, the worker queries `dispatch_jobs` every `0.5s` (`2 QPS`) and runs `recover_stale_jobs` every `15s`. On Neon Free, continuous polling can prevent autosuspend.
-5. **Sequential offer polling in smoke tests:**
-   - Polling riders sequentially over remote HTTPS multiplied wall-clock delay in the live 5-order smoke test (`4/5` in `30s`).
+### Observed / Verified
+1. **Per-ping PostgreSQL queries (Code-verified):** Every `POST /api/riders/:id/location` executes 1 JWT user lookup, 1 `Rider` lookup, and 1 active `Order` query (`~60 QPS` at 100 riders pinging every `5s`).
+2. **Threadpool / GIL contention under burst (Local benchmark):** Heavy simultaneous rider polling + order creation bursts push tail latency (`p95`) up while preserving zero double assignments and zero capacity violations.
+3. **1 GiB RAM ceiling on `Standard_B2ats_v2`:** Sustained high-concurrency benchmarks (`high` preset: `150r / 500o`) can push memory into swap if Postgres/Redis/worker concurrency grow unchecked.
+4. **Scanner `404` log noise (Live Azure):** Automated Certificate Transparency scanners probe `/.env`, `/.git`, `/wp-*`, etc.; currently harmless (`404`s) but wake Django briefly.
+5. **Historical cloud ceiling (Retired Render Free `0.1 vCPU` + Neon + Upstash):** Capped at `12.09 req/s` (`116/300` delivered in `120s`), which motivated the move to Azure VM + Docker Compose.
 
-### Hypothetical Future Scaling Concerns (Not Yet Observed)
+### Hypothetical Future Scaling Concerns (Not Yet Observed on Azure)
 - Single dispatch worker thread falling behind at `>50–100` concurrent `READY` events/second.
-- Redis memory / `GEOSEARCH` cost at tens of thousands of concurrent riders.
-- In-memory `OrderEventHub` fan-out across thousands of concurrent SSE subscribers on one event loop.
+- Exhausting B-series CPU burst credits under sustained load (monitor `CPU Credits Remaining` in Azure Metrics).
 - UUID index fragmentation at multi-million row scale.
 
 ---
 
-## 3. Baseline Metrics to Compare Against
-
-- **Local 100r / 300o (20 executor threads, local PG 17.5 + Redis):**
-  - `300/300` submitted in `40.77s`, delivered in `44.82s` (`6.69 orders/s`), `0` errors/timeouts, `0` double assignments, `0` capacity violations, `0` expired offers, `0` stranded jobs.
-  - `/health` with 2 open SSE streams: `12.4ms`.
-  - Assignment latency (`ready_at → accepted`): `p50 6.26s`, `p95 11.61s`, `max 17.36s`.
-- **Live Render Free (`5` orders smoke test + full E2E):**
-  - `30/31` checks passed, `0` errors, `0` double assignments.
-  - `POST /api/support/ask` live Groq tool-calling: `3145ms`.
-  - `READY` → worker offer creation: `3611ms`.
-
----
-
-## 4. Potential Optimization Directions (Ranked by Impact / Complexity)
+## 3. Potential Optimization Directions (Ranked by Impact / Complexity)
 
 | Rank | Optimization | Expected Impact | Complexity | Trade-Off |
 | :--- | :--- | :--- | :--- | :--- |
-| **1** | **Co-locate Render, Neon, and Upstash in the same region** | High (live latency) | Trivial (config) | None |
-| **2** | **Tune `ASGI_SYNC_EXECUTOR_WORKERS` (e.g., `8–12`)** | High (burst concurrency) | Trivial (env var) | Higher peak DB connections against Neon Free |
-| **3** | **Avoid redundant DB queries on `POST /api/riders/:id/location`** (verify rider ID from JWT claim + short-TTL cache of active assigned orders) | High (cuts ~60 QPS on pings) | Low–Medium | Slight staleness window on order assignment unless invalidated |
-| **4** | **Batch/parallel dispatch worker or `N=2` worker threads** | Medium–High (burst dispatch) | Low | Slightly higher DB connection count |
-| **5** | **Exponential idle backoff in dispatch worker** (or `LISTEN/NOTIFY`) | Medium (saves Neon idle compute) | Low–Medium | Slightly slower pickup when woken by external worker |
-| **6** | **Redis Pub/Sub backend for `OrderEventHub`** | Required for multi-worker/horizontal scale | Medium | Consumes Upstash Free command quota |
-| **7** | **Convert hot read endpoints (`GET /offers`, `POST /location`) to native async** | Medium | Medium–High | More code complexity; requires async ORM/Redis clients |
+| **1** | **Path allowlist in `caddy/Caddyfile`** (`/health`, `/docs`, `/api/*` → proxy; everything else → `abort`) | Drops scanner CPU/egress/log noise to near zero | Trivial | Double-check exact public route list before reloading |
+| **2** | **Switch `postgres` to free Azure Flexible Server `B1ms`** *(if VM RAM ever gets tight)* | Frees Postgres RAM on VM (`3 GiB` total across VM+DB) at `~$3.65/mo` | Low | Adds ~1–2 ms intra-region DB RTT + firewall/SSL config |
+| **3** | **Avoid redundant DB queries on `POST /api/riders/:id/location`** (rider ownership from JWT claim + short-TTL active order cache) | Cuts ~60 QPS on location pings | Low–Medium | Slight invalidation complexity on assignment |
+| **4** | **Switch `pyproject.toml` to `psycopg[binary]>=3.3.11`** | Uses Cython libpq wrapper; removes `libpq5` APT step | Trivial | Slightly larger wheel |
+| **5** | **Tune `ASGI_SYNC_EXECUTOR_WORKERS` (test `8` vs `12`)** & add simple rate limiting (Bonus) | Better burst tuning + abuse protection on public endpoints | Low | Higher RAM/DB connections at `12` |
+| **6** | **Exponential idle backoff in dispatch worker** | Slightly lower idle CPU/DB activity | Low–Medium | Slightly slower wake if driven by external worker |
+| **7** | **Redis Pub/Sub backend for `OrderEventHub`** | Required for multi-worker / horizontal scaling | Medium | Extra serialization & complexity |
 
 ---
 
-## 5. What to Measure Before Optimizing
+## 4. Correctness Invariants That Must Never Regress
 
-1. Confirm actual **region** of Render, Neon, and Upstash before changing code.
-2. Measure per-query latency breakdown (DB connect vs. JWT lookup vs. view query vs. Redis RTT) on Render.
-3. Measure actual queue depth (`dispatch_jobs WHERE status='PENDING'`) and `locked_at` processing duration during a burst.
-4. Measure Upstash monthly command usage and Neon active compute hours.
-
----
-
-## 6. Correctness Invariants That Must Never Regress
-
-Any future optimization **must** preserve:
 1. `dispatch_offers.one_accepted_offer_per_order` (zero double assignment).
 2. `dispatch_offers.one_offer_per_order_rider` (no repeat offers to same rider).
 3. `riders.rider_active_plus_reserved_lte_capacity` and `>= 0` constraints (zero capacity overflow).

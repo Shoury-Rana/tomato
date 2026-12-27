@@ -5,7 +5,7 @@
 | :--- | :--- | :--- |
 | `--mode` | **Required** (`local-env` \| `local-example` \| `deployed`) | Selects target config. `local-env` reads `.env`, `local-example` reads `.env.example`, `deployed` skips reading local `.env` files unless `--env-file` is passed. |
 | `--level` | `low` (`low` \| `moderate` \| `high` \| `custom`) | Picks a preset load profile:<br>• `low`: `10r / 2rest / 5c / 20 orders`, conc `5`, `2` SSE, `60s` deadline<br>• `moderate`: `100r / 10rest / 30c / 300 orders`, conc `25`, `5` SSE, `120s` deadline *(matches eval checklist)*<br>• `high`: `150r / 15rest / 50c / 500 orders`, conc `30`, `10` SSE, `240s` deadline<br>• `custom`: starts from `50r / 5rest / 15c / 100 orders` and applies your override flags |
-| `--url` | `None` | Overrides base URL. Defaults to `https://tomato-0i3x.onrender.com` for `deployed`, or `http://127.0.0.1:<port>` for local modes. |
+| `--url` | `None` | Overrides base URL. Defaults to `https://tomato.shouryrana.com/` for `deployed`, or `http://127.0.0.1:<port>` for local modes. |
 | `--env-file` | `None` | Points to a custom env file instead of `.env` or `.env.example`. |
 | `--webhook-secret` | `None` | Overrides the HMAC signing secret used for `X-Signature`. Defaults to `PAYMENT_WEBHOOK_SECRET` from env file in local modes, else `whsec_aiopen_r2_test`. |
 

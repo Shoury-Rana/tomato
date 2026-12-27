@@ -13,7 +13,7 @@ Outputs compact, batched, token-efficient reports (tokens/secrets redacted):
 Modes:
     local-env      Local server configured with .env
     local-example  Local server configured with .env.example
-    deployed       Remote deployment (default https://tomato-0i3x.onrender.com)
+    deployed       Remote deployment (default https://tomato.shouryrana.com/)
 
 Load levels:
     low       10 riders, 2 restaurants, 5 customers, 20 orders (<50 traffic)
@@ -64,7 +64,7 @@ except ImportError:
     dotenv_values = None  # type: ignore[assignment]
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_DEPLOYED_URL = "https://tomato-0i3x.onrender.com"
+DEFAULT_DEPLOYED_URL = "https://tomato.shouryrana.com/"
 DEFAULT_WEBHOOK_SECRET = "whsec_aiopen_r2_test"
 
 # Isolated coordinate zones (>50 km apart, well beyond max 25 km dispatch radius)

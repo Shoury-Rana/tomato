@@ -2,15 +2,18 @@
 
 Modular Django 6.1 + DRF + PostgreSQL + Redis GEO + Uvicorn ASGI backend implementing concurrent-safe dispatch, 5s rider location tracking, SSE live ETAs, HMAC-verified idempotent payment webhooks, and tool-grounded AI support.
 
+**Live Deployment:** `https://tomato.shouryrana.com` (Azure for Students VM + Docker Compose + Caddy TLS; Swagger UI at `/docs`, health probe at `/health`).
+
 ## Stack
 
 - **API:** Django 6.1 + Django REST Framework + SimpleJWT + `drf-spectacular` (`GET /docs`)
 - **ASGI:** Uvicorn (`--workers 1` with `ThreadedASGIHandler` in `config/asgi.py`)
-- **Database:** PostgreSQL (`SELECT ... FOR UPDATE SKIP LOCKED`, partial unique constraints, `CHECK` constraints)
-- **Locations:** Redis GEO (`riders:geo`) + 60s heartbeat keys (`rider:hb:<id>`)
+- **Proxy / TLS:** Caddy 2 (`caddy:2-alpine`) with `flush_interval -1` (unbuffered SSE) and automatic Let's Encrypt HTTPS
+- **Database:** PostgreSQL 17 (`postgres:17-alpine`; `SELECT ... FOR UPDATE SKIP LOCKED`, partial unique constraints, `CHECK` constraints)
+- **Locations:** Redis 8 GEO (`redis:8-alpine`; `riders:geo` + 60s heartbeat keys `rider:hb:<id>`)
 - **Background Queue:** PostgreSQL-backed `DispatchJob` transactional outbox + supervised worker thread (`MAX_DISPATCH_ATTEMPTS = 10` with exponential backoff up to `60s`, `MAX_DISPATCH_AGE_SECONDS = 600`)
 - **Realtime Tracking:** Async SSE (`GET /api/orders/:id/track`) with `Authorization: Bearer <token>`
-- **AI Support:** OpenAI-compatible tool-calling via `httpx` (Groq default) + deterministic tool-backed fallback
+- **AI Support:** OpenAI-compatible tool-calling via `httpx` (Groq default: `openai/gpt-oss-20b`) + deterministic tool-backed fallback
 
 ## Core Endpoints
 
@@ -50,21 +53,23 @@ Because `order_track_sse_view` is a plain async Django view (not a DRF `APIView`
   - `event: eta.updated` — emitted alongside `rider.location` with updated two-leg Haversine ETA (`eta_minutes`, `eta_seconds`, `distance_km`, `basis`).
   - `: keepalive` — SSE comment sent every `SSE_KEEPALIVE_SECONDS` (default `15s`) while idle.
 - **Termination:** Stream closes automatically after emitting a `snapshot` or `order.status` event with status `DELIVERED` or `CANCELLED`.
-- **Reconnect:** Clients simply reopen the GET stream and receive a fresh `snapshot` from PostgreSQL/Redis (no historical event replay).
+- **Reconnect:** Clients reopen the GET stream and receive a fresh `snapshot` from PostgreSQL/Redis (no historical event replay).
 
 ## Environment Variables
 
-Copy `.env.example` to `.env` and configure:
+Copy `.env.example` (local) or `.env.azure.example` (Azure Docker Compose) to `.env` and configure:
 
 | Variable | Description |
 | :--- | :--- |
-| `DEBUG` | `true` locally; set `false` on deployment |
-| `SECRET_KEY` | Strong random signing secret in deployment |
-| `ALLOWED_HOSTS` | Comma-separated allowed hostnames |
-| `DATABASE_URL` | PostgreSQL DSN (e.g., `postgresql://postgres:admin@localhost:5432/tomato_db`) |
-| `MIGRATION_DATABASE_URL` | Optional direct (non-pooler) PostgreSQL URL used only during `build.sh` migrations |
-| `REDIS_URL` | Redis DSN (e.g., `redis://localhost:6379`) |
-| `ASGI_SYNC_EXECUTOR_WORKERS` | Bounded sync DRF threadpool size (`.env.example`: `12`; code default: `4`) |
+| `APP_DOMAIN` | Public domain used by Caddy TLS (e.g., `tomato.shouryrana.com`) |
+| `DEBUG` | `true` locally; set `false` in deployment |
+| `SECRET_KEY` | Strong random signing secret (`openssl rand -hex 32`) |
+| `ALLOWED_HOSTS` | Comma-separated allowed hostnames (include `localhost,127.0.0.1` for container healthchecks) |
+| `CSRF_TRUSTED_ORIGINS` | Comma-separated HTTPS origins behind reverse proxy (e.g., `https://tomato.shouryrana.com`) |
+| `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PASSWORD` | Docker Compose PostgreSQL credentials (also used to assemble `DATABASE_URL` inside `docker-compose.yml`) |
+| `DATABASE_URL` | PostgreSQL DSN (local default: `postgresql://postgres:admin@localhost:5432/tomato_db`) |
+| `REDIS_URL` | Redis DSN (local: `redis://localhost:6379`; Compose: `redis://redis:6379/0`) |
+| `ASGI_SYNC_EXECUTOR_WORKERS` | Bounded sync DRF threadpool size (code default: `4`; `1 GiB` VM: `8`; local benchmark: `12`) |
 | `DB_CONN_MAX_AGE` | Persistent DB connection max age in seconds (default `60`) |
 | `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` for eval |
 | `PAYMENT_WEBHOOK_TOLERANCE_SECONDS` | Replay window in seconds (default `300`) |
@@ -81,8 +86,16 @@ Copy `.env.example` to `.env` and configure:
 | `ETA_ROAD_FACTOR` / `ETA_AVG_SPEED_KMH` | ETA model constants (default `1.3` / `25.0`) |
 | `LLM_API_KEY` | Optional Groq / OpenAI-compatible API key (uses deterministic fallback when empty) |
 | `LLM_BASE_URL` | Default `https://api.groq.com/openai/v1/chat/completions` |
-| `LLM_MODEL` | Default `llama-3.1-8b-instant` |
+| `LLM_MODEL` | Default `openai/gpt-oss-20b` |
 | `LLM_TIMEOUT_SECONDS` | HTTP timeout for LLM calls (default `15`) |
+| `MIGRATION_DATABASE_URL` | *Legacy (unused in Docker Compose)* — optional direct URL used only by `build.sh` |
+
+## Deployment (Azure VM + Docker Compose + Caddy)
+
+Production runs on a single Ubuntu 24.04 LTS Azure VM (`vps-1`, `Standard_B2ats_v2`, Malaysia West) with Docker Compose orchestrating `postgres`, `redis`, `web` (built from `Dockerfile` using `python:3.15-slim` + `uv:0.14` + `libpq5`), and `caddy`. See:
+
+- [docs/DEPLOYMENT_AND_CONFIGURATION.md](docs/DEPLOYMENT_AND_CONFIGURATION.md) — full architecture, Dockerfile/Compose/Caddy configuration, and env reference
+- [docs/OPS_WALKTHROUGH.md](docs/OPS_WALKTHROUGH.md) — SSH, logs, redeploys, clean DB/Redis reset (`scripts/reset_state.sh`), monitoring, billing checks, and teardown
 
 ## Local Development
 
@@ -100,7 +113,7 @@ uv run python manage.py run_dispatcher
 
 ## Testing & Verification
 
-Run Django unit/concurrency tests and OpenAPI validation against local PostgreSQL and Redis:
+Run the 24 Django unit/audit/concurrency tests and OpenAPI validation against local PostgreSQL and Redis:
 
 ```powershell
 $env:DATABASE_URL="postgresql://postgres:admin@localhost:5432/tomato_db"
@@ -113,7 +126,11 @@ Run the simulator (`scripts/simulate.py`) or full end-to-end suite (`scripts/tes
 
 ```powershell
 uv run python scripts/simulate.py --url http://127.0.0.1:8000 --riders 100 --orders 200
-uv run python scripts/test_suite.py --mode local-example --level moderate --start-server --check-db
+uv run python scripts/test_suite.py --mode deployed --level moderate --url https://tomato.shouryrana.com --include-expiry --include-offline --include-keepalive
 ```
 
-*(When repeating local load benchmarks, truncate DB tables and run `FLUSHDB` on Redis between runs so leftover `READY` orders or `riders:geo` members don't contaminate the next run.)*
+On the Azure VM, reset all app tables and flush Redis cleanly between test runs without touching migrations or TLS certificates:
+
+```bash
+./scripts/reset_state.sh --yes
+```
