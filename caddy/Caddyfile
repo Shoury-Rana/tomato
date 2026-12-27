@@ -1,0 +1,10 @@
+{$APP_DOMAIN:tomato.shouryrana.com} {
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+	}
+
+	reverse_proxy web:8000 {
+		flush_interval -1
+	}
+}

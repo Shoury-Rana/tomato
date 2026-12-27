@@ -1,0 +1,16 @@
+.git
+.gitignore
+.gitattributes
+.venv
+.uv-python
+.env
+.env.*
+__pycache__
+**/__pycache__
+*.py[cod]
+*.log
+test_results
+caddy
+docker-compose*.yml
+.vscode
+.idea
